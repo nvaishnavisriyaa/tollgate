@@ -39,11 +39,7 @@ func main() {
 	}
 	var backends []*balancer.Backend
 	for _, u := range cfg.Upstreams {
-		parsed, err := url.Parse(u.URL)
-		if err != nil || parsed.Host == "" {
-			log.Error("bad upstream url", "upstream", u.Name, "url", u.URL)
-			os.Exit(1)
-		}
+		parsed, _ := url.Parse(u.URL) // already validated by config.Load
 		key := ""
 		if u.APIKeyEnv != "" {
 			if key = os.Getenv(u.APIKeyEnv); key == "" {

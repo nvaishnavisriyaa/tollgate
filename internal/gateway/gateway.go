@@ -4,7 +4,11 @@ package gateway
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -47,7 +51,7 @@ type client struct {
 type Gateway struct {
 	pool      *balancer.Pool
 	proxies   map[*balancer.Backend]*httputil.ReverseProxy
-	clients   map[string]*client // keyed by API key
+	clients   map[[32]byte]*client // keyed by SHA-256 of the API key
 	guard     *guard.Guard
 	maxBody   int64
 	log       *slog.Logger
@@ -88,7 +92,7 @@ func New(o Options) *Gateway {
 	g := &Gateway{
 		pool:      o.Pool,
 		proxies:   map[*balancer.Backend]*httputil.ReverseProxy{},
-		clients:   map[string]*client{},
+		clients:   map[[32]byte]*client{},
 		guard:     o.Guard,
 		maxBody:   o.MaxBodyBytes,
 		log:       o.Logger,
@@ -97,7 +101,7 @@ func New(o Options) *Gateway {
 	}
 	now := time.Now()
 	for _, c := range o.Clients {
-		g.clients[c.Key] = &client{name: c.Name, bucket: ratelimit.NewBucket(c.RPS, c.Burst, now)}
+		g.clients[sha256.Sum256([]byte(c.Key))] = &client{name: c.Name, bucket: ratelimit.NewBucket(c.RPS, c.Burst, now)}
 	}
 
 	g.requests = g.reg.NewCounterVec("tollgate_requests_total", "Requests handled, by backend and status code.", "backend", "code")
@@ -108,7 +112,7 @@ func New(o Options) *Gateway {
 	g.limited = g.reg.NewCounterVec("tollgate_ratelimited_total", "Requests rejected with 429.", "client")
 	g.blocked = g.reg.NewCounterVec("tollgate_guard_blocked_total", "Requests blocked by guardrails.", "reason")
 	g.redactions = g.reg.NewCounterVec("tollgate_pii_redactions_total", "PII values redacted before reaching a backend.", "type")
-	g.tokens = g.reg.NewCounterVec("tollgate_tokens_total", "LLM tokens reported by backends (non-streaming responses).", "client", "backend")
+	g.tokens = g.reg.NewCounterVec("tollgate_tokens_total", "LLM tokens reported by backends (JSON and streaming responses).", "client", "backend")
 	g.reg.NewGaugeFunc("tollgate_backend_healthy", "1 if the backend is healthy.", []string{"backend"}, func() []metrics.Sample {
 		var s []metrics.Sample
 		for _, b := range g.pool.Backends {
@@ -153,8 +157,15 @@ func (g *Gateway) newProxy(b *balancer.Backend, rt http.RoundTripper) *httputil.
 		ModifyResponse: func(res *http.Response) error {
 			res.Header.Set("X-Tollgate-Backend", b.Name)
 			st, _ := res.Request.Context().Value(attemptKey{}).(*attempt)
-			if st != nil && strings.HasPrefix(res.Header.Get("Content-Type"), "application/json") {
+			if st == nil {
+				return nil
+			}
+			ct := res.Header.Get("Content-Type")
+			switch {
+			case strings.HasPrefix(ct, "application/json"):
 				g.countTokens(res, st.client, b.Name)
+			case strings.HasPrefix(ct, "text/event-stream") && res.Header.Get("Content-Encoding") == "":
+				res.Body = newUsageScanner(res.Body, func(n float64) { g.tokens.Add(n, st.client, b.Name) })
 			}
 			return nil
 		},
@@ -171,26 +182,41 @@ func (g *Gateway) newProxy(b *balancer.Backend, rt http.RoundTripper) *httputil.
 }
 
 // countTokens reads usage.total_tokens from a JSON response and puts the body back.
+// Bodies over the limit, or that fail to read, are passed through untouched.
 func (g *Gateway) countTokens(res *http.Response, clientName, backend string) {
 	const limit = 4 << 20
 	if res.ContentLength > limit {
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, limit))
-	res.Body.Close()
-	res.Body = io.NopCloser(bytes.NewReader(body))
-	if err != nil {
+	orig := res.Body
+	body, err := io.ReadAll(io.LimitReader(orig, limit+1))
+	if err != nil || len(body) > limit {
+		// Replay what was read, then the rest (or the same read error), so the
+		// client gets exactly what the upstream sent.
+		res.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), orig), orig}
 		return
 	}
+	orig.Close()
+	res.Body = io.NopCloser(bytes.NewReader(body))
 	res.ContentLength = int64(len(body))
 	res.Header.Set("Content-Length", strconv.Itoa(len(body)))
-	var u struct {
-		Usage struct {
-			TotalTokens float64 `json:"total_tokens"`
-		} `json:"usage"`
+
+	// The client's Accept-Encoding is forwarded, so the upstream may compress.
+	// Decompress a copy for counting; the client still gets the original bytes.
+	if res.Header.Get("Content-Encoding") == "gzip" {
+		zr, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		if body, err = io.ReadAll(io.LimitReader(zr, limit)); err != nil {
+			return
+		}
 	}
-	if json.Unmarshal(body, &u) == nil && u.Usage.TotalTokens > 0 {
-		g.tokens.Add(u.Usage.TotalTokens, clientName, backend)
+	if n := usageTokens(body); n > 0 {
+		g.tokens.Add(n, clientName, backend)
 	}
 }
 
@@ -208,14 +234,21 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.requests.Inc(backendName, strconv.Itoa(code))
 		g.latency.Observe(dur.Seconds())
 		if g.accessLog {
-			g.log.Info("request", "method", r.Method, "path", r.URL.Path, "client", clientName,
+			g.log.Info("request", "id", r.Header.Get("X-Request-Id"), "method", r.Method, "path", r.URL.Path, "client", clientName,
 				"backend", backendName, "status", code, "duration_ms", dur.Milliseconds())
 		}
 	}()
 
+	// 0. Correlate logs across client, gateway and upstream.
+	reqID := requestID(r.Header.Get("X-Request-Id"))
+	r.Header.Set("X-Request-Id", reqID)
+	rec.Header().Set("X-Request-Id", reqID)
+
 	// 1. Authenticate with a gateway-issued key (never the provider's key).
-	key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	c, ok := g.clients[key]
+	// Keys are looked up by hash so lookup time does not depend on how much
+	// of a guessed key matches a real one.
+	key := bearerToken(r.Header.Get("Authorization"))
+	c, ok := g.clients[sha256.Sum256([]byte(key))]
 	if key == "" || !ok {
 		writeError(rec, http.StatusUnauthorized, "invalid_api_key", "missing or unknown gateway API key")
 		return
@@ -242,8 +275,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 4. Guardrails on chat requests.
-	if r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" {
+	// 4. Guardrails on prompt-carrying requests (chat, legacy completions, responses).
+	if guarded(r) {
 		res, err := g.guard.Check(body)
 		if err != nil {
 			writeError(rec, http.StatusBadRequest, "invalid_json", err.Error())
@@ -268,10 +301,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	tried := map[*balancer.Backend]bool{}
 	var lastErr error
+	var failed *balancer.Backend
 	for range g.pool.Backends {
 		b := g.pool.Pick(func(b *balancer.Backend) bool { return tried[b] })
 		if b == nil {
 			break
+		}
+		if failed != nil {
+			g.failovers.Inc(failed.Name) // counted only when there is somewhere to fail over to
 		}
 		tried[b] = true
 		backendName = b.Name
@@ -291,9 +328,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			return // the client disconnected; not the backend's fault
 		}
-		lastErr = st.err
+		lastErr, failed = st.err, b
 		g.upstreamErr.Inc(b.Name)
-		g.failovers.Inc(b.Name)
 		if b.SetHealthy(false) { // passive health check: stop sending traffic now
 			g.log.Warn("backend down", "backend", b.Name, "reason", "upstream error", "err", st.err)
 		}
@@ -312,6 +348,36 @@ func (g *Gateway) forward(b *balancer.Backend, w http.ResponseWriter, r *http.Re
 	b.Acquire()
 	defer b.Release()
 	g.proxies[b].ServeHTTP(w, r)
+}
+
+// guarded reports whether a request carries a prompt the guardrails must inspect.
+// Matching on the suffix also covers trailing slashes and provider base paths.
+func guarded(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	p := strings.TrimRight(r.URL.Path, "/")
+	return strings.HasSuffix(p, "/completions") || strings.HasSuffix(p, "/responses") // includes /chat/completions
+}
+
+// bearerToken extracts the token from an "Authorization: Bearer <token>" header.
+// The scheme is case-insensitive (RFC 7235); anything else yields "".
+func bearerToken(h string) string {
+	const scheme = "bearer "
+	if len(h) <= len(scheme) || !strings.EqualFold(h[:len(scheme)], scheme) {
+		return ""
+	}
+	return strings.TrimSpace(h[len(scheme):])
+}
+
+// requestID keeps a sane client-supplied ID, or makes a new random one.
+func requestID(in string) string {
+	if n := len(in); n > 0 && n <= 128 && !strings.ContainsFunc(in, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
+		return in
+	}
+	var b [8]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 func writeError(w http.ResponseWriter, code int, typ, msg string) {

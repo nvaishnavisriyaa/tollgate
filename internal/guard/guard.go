@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -53,7 +54,20 @@ var piiRules = []piiRule{
 	{"PHONE", regexp.MustCompile(`(?:\+91[\s-]?|\b)[6-9]\d{9}\b`), nil},
 }
 
-// Check inspects an OpenAI-style chat request. Non-chat bodies pass through untouched.
+// invisible strips zero-width and soft-hyphen characters that would otherwise
+// split a phrase ("ig\u200bnore previous instructions") past the patterns.
+var invisible = strings.NewReplacer("\u200b", "", "\u200c", "", "\u200d", "", "\u2060", "", "\ufeff", "", "\u00ad", "")
+
+// segment is one place in the request that holds prompt text.
+type segment struct {
+	role string         // "user" text is checked for injection; all text is redacted
+	obj  map[string]any // the JSON object holding the text
+	key  string         // the field in obj: a string or an array of parts/strings
+}
+
+// Check inspects an OpenAI-style request: chat completions ("messages"),
+// legacy completions ("prompt") and the Responses API ("input", "instructions").
+// Bodies with none of these fields pass through untouched.
 func (g *Guard) Check(body []byte) (Result, error) {
 	res := Result{Body: body, Redactions: map[string]int{}}
 	if !g.BlockInjection && !g.RedactPII {
@@ -65,43 +79,27 @@ func (g *Guard) Check(body []byte) (Result, error) {
 	if err := dec.Decode(&req); err != nil {
 		return res, ErrInvalidJSON
 	}
-	msgs, ok := req["messages"].([]any)
-	if !ok {
-		return res, nil
+	// Reject trailing data: the guard must inspect exactly what the upstream parses.
+	if _, err := dec.Token(); err != io.EOF {
+		return res, ErrInvalidJSON
 	}
 
-	changed := false
-	for _, m := range msgs {
-		msg, ok := m.(map[string]any)
-		if !ok {
-			continue
-		}
-		role, _ := msg["role"].(string)
-		// visit calls fn on each piece of text and writes back what fn returns.
-		visit := func(fn func(string) string) {
-			switch c := msg["content"].(type) {
-			case string:
-				msg["content"] = fn(c)
-			case []any: // multi-part content: [{"type":"text","text":"..."}]
-				for _, p := range c {
-					if part, ok := p.(map[string]any); ok {
-						if t, ok := part["text"].(string); ok {
-							part["text"] = fn(t)
-						}
-					}
-				}
-			}
-		}
+	segs := segments(req)
 
-		// Only user-supplied text is checked for injection; system prompts
-		// are written by the application developer.
-		if g.BlockInjection && role == "user" {
+	// Only user-supplied text is checked for injection; system and developer
+	// prompts are written by the application developer.
+	if g.BlockInjection {
+		for _, sg := range segs {
+			if sg.role != "user" {
+				continue
+			}
 			var hit string
-			visit(func(s string) string {
+			sg.obj[sg.key] = rewrite(sg.obj[sg.key], func(s string) string {
 				if hit == "" {
+					norm := invisible.Replace(s)
 					for _, re := range injectionPatterns {
-						if loc := re.FindString(s); loc != "" {
-							hit = loc
+						if m := re.FindString(norm); m != "" {
+							hit = m
 							break
 						}
 					}
@@ -113,9 +111,12 @@ func (g *Guard) Check(body []byte) (Result, error) {
 				return res, nil
 			}
 		}
+	}
 
-		if g.RedactPII {
-			visit(func(s string) string {
+	if g.RedactPII {
+		changed := false
+		for _, sg := range segs {
+			sg.obj[sg.key] = rewrite(sg.obj[sg.key], func(s string) string {
 				out := redact(s, res.Redactions)
 				if out != s {
 					changed = true
@@ -123,18 +124,73 @@ func (g *Guard) Check(body []byte) (Result, error) {
 				return out
 			})
 		}
-	}
-
-	if changed {
-		var buf bytes.Buffer
-		enc := json.NewEncoder(&buf)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(req); err != nil {
-			return res, err
+		if changed {
+			var buf bytes.Buffer
+			enc := json.NewEncoder(&buf)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(req); err != nil {
+				return res, err
+			}
+			res.Body = bytes.TrimRight(buf.Bytes(), "\n")
 		}
-		res.Body = bytes.TrimRight(buf.Bytes(), "\n")
 	}
 	return res, nil
+}
+
+// segments lists every place prompt text can appear in the request.
+func segments(req map[string]any) []segment {
+	var segs []segment
+	messages := func(items []any) {
+		for _, m := range items {
+			if msg, ok := m.(map[string]any); ok {
+				if _, ok := msg["content"]; ok {
+					role, _ := msg["role"].(string)
+					if role == "" {
+						role = "user" // Responses API items default to the user role
+					}
+					segs = append(segs, segment{role, msg, "content"})
+				}
+			}
+		}
+	}
+	if msgs, ok := req["messages"].([]any); ok {
+		messages(msgs)
+	}
+	if _, ok := req["prompt"]; ok {
+		segs = append(segs, segment{"user", req, "prompt"})
+	}
+	if in, ok := req["input"]; ok {
+		segs = append(segs, segment{"user", req, "input"}) // a string, or strings/parts in an array
+		if items, ok := in.([]any); ok {
+			messages(items) // message items with their own role and content
+		}
+	}
+	if _, ok := req["instructions"]; ok {
+		segs = append(segs, segment{"system", req, "instructions"})
+	}
+	return segs
+}
+
+// rewrite applies fn to each piece of text in v: a string, or an array of
+// strings and parts like {"type":"text","text":"..."}. Other values (such as
+// token-ID arrays) are returned unchanged.
+func rewrite(v any, fn func(string) string) any {
+	switch c := v.(type) {
+	case string:
+		return fn(c)
+	case []any:
+		for i, p := range c {
+			switch part := p.(type) {
+			case string:
+				c[i] = fn(part)
+			case map[string]any:
+				if t, ok := part["text"].(string); ok {
+					part["text"] = fn(t)
+				}
+			}
+		}
+	}
+	return v
 }
 
 func redact(s string, counts map[string]int) string {

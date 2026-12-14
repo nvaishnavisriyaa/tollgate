@@ -27,7 +27,10 @@ func main() {
 	})
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Stream   bool `json:"stream"`
+			Stream        bool `json:"stream"`
+			StreamOptions struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
 			Messages []struct {
 				Role    string `json:"role"`
 				Content any    `json:"content"`
@@ -39,21 +42,22 @@ func main() {
 		}
 		lastUser, promptWords := "", 0
 		for _, m := range req.Messages {
-			if s, ok := m.Content.(string); ok {
-				promptWords += len(strings.Fields(s))
-				if m.Role == "user" {
-					lastUser = s
-				}
+			s := text(m.Content)
+			promptWords += len(strings.Fields(s))
+			if m.Role == "user" {
+				lastUser = s
 			}
 		}
-		if len(lastUser) > 200 {
-			lastUser = lastUser[:200] + "..."
+		if r := []rune(lastUser); len(r) > 200 { // cut on a rune boundary, not mid-character
+			lastUser = string(r[:200]) + "..."
 		}
 		reply := fmt.Sprintf("Hello from %s. You said: %s", *name, lastUser)
 		words := strings.Fields(reply)
 
 		time.Sleep(*latency)
 		w.Header().Set("X-Mock-Upstream", *name)
+		usage := map[string]int{"prompt_tokens": promptWords, "completion_tokens": len(words),
+			"total_tokens": promptWords + len(words)}
 
 		if !req.Stream {
 			w.Header().Set("Content-Type", "application/json")
@@ -61,8 +65,7 @@ func main() {
 				"id": "chatcmpl-mock", "object": "chat.completion", "model": "mock-llm",
 				"choices": []any{map[string]any{"index": 0, "finish_reason": "stop",
 					"message": map[string]string{"role": "assistant", "content": reply}}},
-				"usage": map[string]int{"prompt_tokens": promptWords, "completion_tokens": len(words),
-					"total_tokens": promptWords + len(words)},
+				"usage": usage,
 			})
 			return
 		}
@@ -83,10 +86,37 @@ func main() {
 			case <-time.After(*tokenDelay):
 			}
 		}
+		if req.StreamOptions.IncludeUsage { // like OpenAI: a final chunk with usage and no choices
+			chunk, _ := json.Marshal(map[string]any{
+				"id": "chatcmpl-mock", "object": "chat.completion.chunk", "model": "mock-llm",
+				"choices": []any{}, "usage": usage,
+			})
+			fmt.Fprintf(w, "data: %s\n\n", chunk)
+		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
 		flusher.Flush()
 	})
 
 	log.Printf("mockllm %s listening on %s", *name, *addr)
 	log.Fatal(http.ListenAndServe(*addr, mux))
+}
+
+// text returns the text of a message's content: a string, or the "text"
+// fields of multi-part content ([{"type":"text","text":"..."}]).
+func text(content any) string {
+	switch c := content.(type) {
+	case string:
+		return c
+	case []any:
+		var parts []string
+		for _, p := range c {
+			if m, ok := p.(map[string]any); ok {
+				if t, ok := m["text"].(string); ok {
+					parts = append(parts, t)
+				}
+			}
+		}
+		return strings.Join(parts, " ")
+	}
+	return ""
 }

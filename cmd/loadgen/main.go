@@ -21,6 +21,10 @@ func main() {
 	n := flag.Int("n", 5000, "total requests")
 	c := flag.Int("c", 32, "concurrent workers")
 	flag.Parse()
+	if *n < 1 || *c < 1 {
+		fmt.Fprintln(os.Stderr, "loadgen: -n and -c must be at least 1")
+		os.Exit(2)
+	}
 
 	body := `{"model":"mock-llm","messages":[{"role":"user","content":"benchmark request"}]}`
 	client := &http.Client{
@@ -37,6 +41,7 @@ func main() {
 	var mu sync.Mutex
 	lat := make([]time.Duration, 0, *n)
 	codes := map[string]int{}
+	var firstErr error
 	var wg sync.WaitGroup
 	start := time.Now()
 	for w := 0; w < *c; w++ {
@@ -51,7 +56,13 @@ func main() {
 				resp, err := client.Do(req)
 				d := time.Since(t0)
 				code := "error"
-				if err == nil {
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+				} else {
 					io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
 					code = fmt.Sprint(resp.StatusCode)
@@ -77,4 +88,7 @@ func main() {
 		*target, *n, *c, total.Round(time.Millisecond), float64(*n)/total.Seconds())
 	fmt.Printf("latency      p50 %v | p90 %v | p99 %v | max %v\n", pct(.5), pct(.9), pct(.99), pct(1))
 	fmt.Printf("status codes %v\n", codes)
+	if firstErr != nil {
+		fmt.Printf("first error  %v\n", firstErr)
+	}
 }

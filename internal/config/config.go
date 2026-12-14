@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -105,8 +107,43 @@ func (c *Config) validate() error {
 	if len(c.Upstreams) == 0 {
 		return fmt.Errorf("at least one upstream is required")
 	}
+	names := map[string]bool{}
+	for i, u := range c.Upstreams {
+		if u.Name == "" {
+			return fmt.Errorf("upstream #%d has no name", i+1)
+		}
+		if names[u.Name] {
+			return fmt.Errorf("duplicate upstream name %q", u.Name)
+		}
+		names[u.Name] = true
+		p, err := url.Parse(u.URL)
+		if err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" {
+			return fmt.Errorf("upstream %q: url %q must be an absolute http(s) URL", u.Name, u.URL)
+		}
+	}
+	switch c.Strategy {
+	case "", "round_robin", "least_conn":
+	default:
+		return fmt.Errorf("unknown strategy %q (use round_robin or least_conn)", c.Strategy)
+	}
+	if c.MaxBodyBytes < 0 {
+		return fmt.Errorf("max_body_bytes must be positive")
+	}
+	h := c.HealthCheck
+	if !strings.HasPrefix(h.Path, "/") {
+		return fmt.Errorf("health_check.path must start with /")
+	}
+	if h.IntervalMs < 0 || h.TimeoutMs < 0 || h.UnhealthyThreshold < 0 || h.HealthyThreshold < 0 {
+		return fmt.Errorf("health_check values must be positive")
+	}
+	if c.RateLimit.RPS < 0 || c.RateLimit.Burst < 0 {
+		return fmt.Errorf("rate_limit values must not be negative")
+	}
 	seen := map[string]bool{}
 	for _, cl := range c.Clients {
+		if cl.Name == "" {
+			return fmt.Errorf("every client needs a name")
+		}
 		if cl.Key == "" {
 			return fmt.Errorf("client %q has no key (set key or key_env)", cl.Name)
 		}
@@ -114,6 +151,12 @@ func (c *Config) validate() error {
 			return fmt.Errorf("duplicate key for client %q", cl.Name)
 		}
 		seen[cl.Key] = true
+		if cl.RPS < 0 || cl.Burst < 0 {
+			return fmt.Errorf("client %q: rps and burst must not be negative", cl.Name)
+		}
+	}
+	if len(c.Clients) == 0 {
+		return fmt.Errorf("at least one client is required (nobody could call the gateway)")
 	}
 	return nil
 }

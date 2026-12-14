@@ -49,6 +49,11 @@ spec:
           livenessProbe:  # restart only if the process itself is stuck
             httpGet: { path: /healthz, port: 8080 }
             periodSeconds: 10
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
           resources:
             requests: { cpu: 100m, memory: 32Mi }
             limits: { memory: 128Mi }

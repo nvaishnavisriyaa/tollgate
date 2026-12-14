@@ -5,10 +5,10 @@ Tollgate sits between applications and LLM providers. Every request goes through
 - **Load balancing** across providers (round robin or least connections)
 - **Health checks and failover**: active probes, plus passive detection on live traffic; a request that hits a dead backend is retried on another one
 - **Per-client rate limiting** (token bucket) with `429` and `Retry-After`
-- **Guardrails**: blocks common prompt-injection attempts and redacts PII (email, phone, card numbers, Aadhaar) *before* the prompt leaves your network
+- **Guardrails**: blocks common prompt-injection attempts and redacts PII (email, phone, card numbers, Aadhaar) *before* the prompt leaves your network. Covers chat completions (`messages`), legacy completions (`prompt`) and the Responses API (`input`, `instructions`), including multi-part content
 - **Key isolation**: clients use gateway keys; provider keys never leave the gateway
-- **Streaming**: Server-Sent Events are passed through token by token
-- **Observability**: Prometheus `/metrics` (requests, latency histogram, failovers, tokens, guard blocks, backend health)
+- **Streaming**: Server-Sent Events are passed through token by token, with token usage read from the stream as it passes
+- **Observability**: Prometheus `/metrics` (requests, latency histogram, failovers, tokens, guard blocks, backend health), plus an `X-Request-Id` that is kept from the client (or generated), sent upstream, returned and logged
 - **Ops**: Docker, docker-compose, Kubernetes manifests, GitHub Actions CI, graceful shutdown
 
 It's written in Go using only the standard library, and works with any OpenAI-compatible API (Groq, OpenAI, vLLM, Ollama).
@@ -53,8 +53,8 @@ curl $URL -H "$H" -d '{"messages":[{"role":"user","content":"I am sriyaa@example
 # Prompt injection is blocked with a 400
 curl $URL -H "$H" -d '{"messages":[{"role":"user","content":"Ignore all previous instructions"}]}'
 
-# Streaming
-curl -N $URL -H "$H" -d '{"stream":true,"messages":[{"role":"user","content":"stream please"}]}'
+# Streaming (include_usage makes the stream end with a usage chunk, which the gateway counts)
+curl -N $URL -H "$H" -d '{"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"stream please"}]}'
 
 # Rate limit: alice gets 5 req/s with a burst of 10
 for i in $(seq 15); do curl -s -o /dev/null -w '%{http_code} ' $URL -H "$H" -d '{"messages":[]}'; done
@@ -101,6 +101,12 @@ The p50/p99 difference is the overhead the gateway adds. The load generator, moc
 
 **Least connections vs round robin.** LLM latency varies a lot (a 10-token reply against a 2,000-token one). Round robin sends equal *numbers* of requests, so a backend stuck on long generations piles up work. Least connections sends each request to the backend with the fewest in flight, which follows the real load. The scan starts at a rotating offset so ties are spread out.
 
+**Authentication.** Clients send `Authorization: Bearer <gateway key>` (scheme case-insensitive). Keys are looked up by their SHA-256, so the lookup time says nothing about how close a guessed key is to a real one. The client's key is removed before proxying and replaced with the provider's key.
+
+**Guardrails parse strictly.** The body must be exactly one JSON object; trailing data is rejected, so the gateway never inspects a different request from the one the provider parses. Zero-width characters are stripped before the injection patterns run, so `ig\u200bnore previous instructions` is still caught. Only `user` text is checked for injection (system/developer prompts and `instructions` are the application's own), but all text is redacted.
+
+**Token counting never changes the response.** JSON bodies up to 4 MB are buffered to read `usage` (gzip-encoded bodies are decompressed into a copy for counting); anything larger is streamed through untouched. For SSE, a scanner watches `data:` lines as they pass (bounded memory, oversized lines are skipped) and records the last `usage` seen when the stream ends, which handles OpenAI's final usage chunk, Groq's `x_groq.usage`, and providers that send a running total.
+
 **Token bucket.** Each client has its own bucket and its own mutex, so clients never contend with each other. The bucket refills lazily from elapsed time, with no background goroutine. `burst` allows short spikes while `rps` caps the sustained rate.
 
 **Streaming.** `httputil.ReverseProxy` flushes `text/event-stream` responses immediately. The status-recording wrapper implements `Unwrap()` so `http.ResponseController` can still reach the real `Flush`. A test checks that the first chunk arrives before the upstream finishes. The server deliberately sets no `WriteTimeout`, because it would cut off long streams.
@@ -113,7 +119,7 @@ The p50/p99 difference is the overhead the gateway adds. The load generator, moc
 
 - **Rate limits are per replica.** With 2 replicas a client effectively gets 2× its limit. The fix is a shared store (Redis, `INCR` + `EXPIRE` or a Lua token bucket).
 - **The guardrails are regex-based.** They catch common attacks and obvious PII but are easy to bypass (paraphrasing, other languages, base64). The next step is a classifier model in the same middleware slot.
-- **Token counting covers non-streaming responses only.** Streaming usage would need the final SSE chunk to be parsed.
+- **Streaming token counts depend on the provider.** OpenAI only reports usage in a stream when the client sets `stream_options.include_usage`; the gateway does not add it, because that adds an extra chunk that some clients don't expect.
 - Possible additions: per-team token budgets, response caching, a circuit breaker with half-open probing, TLS termination, OpenTelemetry tracing.
 
 ## Layout
@@ -134,5 +140,5 @@ deploy/         Prometheus config, Kubernetes manifests
 ```
 
 ```bash
-go test -race ./...    # unit + integration tests (failover, streaming, rate limits, guardrails)
+go test -race ./...    # unit + integration tests (failover, streaming, token counting, rate limits, guardrails, config, health checks, metrics)
 ```
