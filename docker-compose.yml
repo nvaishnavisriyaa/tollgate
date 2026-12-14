@@ -1,0 +1,26 @@
+services:
+  mock-a:
+    build: .
+    image: tollgate:dev
+    entrypoint: ["/app/mockllm"]
+    command: ["-addr", ":9001", "-name", "mock-a"]
+
+  mock-b:
+    build: .
+    image: tollgate:dev
+    entrypoint: ["/app/mockllm"]
+    command: ["-addr", ":9002", "-name", "mock-b"]
+
+  gateway:
+    build: .
+    image: tollgate:dev
+    command: ["-config", "/app/configs/docker.json"]
+    ports: ["8080:8080"]
+    depends_on: [mock-a, mock-b]
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+    depends_on: [gateway]

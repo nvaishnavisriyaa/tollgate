@@ -1,0 +1,68 @@
+# Local test:  kind create cluster && kind load docker-image tollgate:dev
+#              kubectl apply -f deploy/k8s/ && kubectl port-forward svc/tollgate 8080:80
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tollgate-config
+data:
+  config.json: |
+    {
+      "listen": ":8080",
+      "strategy": "least_conn",
+      "access_log": true,
+      "upstreams": [
+        { "name": "mock-a", "url": "http://mock-a:9001" },
+        { "name": "mock-b", "url": "http://mock-b:9002" }
+      ],
+      "rate_limit": { "rps": 5, "burst": 10 },
+      "clients": [
+        { "name": "alice", "key": "demo-key-alice" },
+        { "name": "loadtest", "key": "demo-key-loadtest", "rps": 100000, "burst": 100000 }
+      ],
+      "guard": { "block_injection": true, "redact_pii": true }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tollgate
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: tollgate }
+  template:
+    metadata:
+      labels: { app: tollgate }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      containers:
+        - name: gateway
+          image: tollgate:dev
+          imagePullPolicy: IfNotPresent
+          args: ["-config", "/etc/tollgate/config.json"]
+          ports: [{ containerPort: 8080 }]
+          readinessProbe: # only receive traffic when at least one upstream is healthy
+            httpGet: { path: /readyz, port: 8080 }
+            periodSeconds: 5
+          livenessProbe:  # restart only if the process itself is stuck
+            httpGet: { path: /healthz, port: 8080 }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          volumeMounts:
+            - { name: config, mountPath: /etc/tollgate }
+      terminationGracePeriodSeconds: 35 # > the gateway's 30s drain
+      volumes:
+        - name: config
+          configMap: { name: tollgate-config }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tollgate
+spec:
+  selector: { app: tollgate }
+  ports: [{ port: 80, targetPort: 8080 }]

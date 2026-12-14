@@ -1,0 +1,23 @@
+{
+  "listen": ":8080",
+  "strategy": "least_conn",
+  "max_body_bytes": 1048576,
+  "access_log": true,
+  "upstreams": [
+    { "name": "mock-a", "url": "http://mock-a:9001" },
+    { "name": "mock-b", "url": "http://mock-b:9002" }
+  ],
+  "health_check": {
+    "path": "/v1/models",
+    "interval_ms": 2000,
+    "timeout_ms": 1000,
+    "unhealthy_threshold": 2,
+    "healthy_threshold": 2
+  },
+  "rate_limit": { "rps": 5, "burst": 10 },
+  "clients": [
+    { "name": "alice", "key": "demo-key-alice" },
+    { "name": "loadtest", "key": "demo-key-loadtest", "rps": 100000, "burst": 100000 }
+  ],
+  "guard": { "block_injection": true, "redact_pii": true }
+}

@@ -1,0 +1,13 @@
+{
+  "listen": ":8080",
+  "strategy": "least_conn",
+  "access_log": true,
+  "upstreams": [
+    { "name": "groq", "url": "https://api.groq.com/openai", "api_key_env": "GROQ_API_KEY" },
+    { "name": "mock-fallback", "url": "http://127.0.0.1:9001" }
+  ],
+  "health_check": { "path": "/v1/models", "interval_ms": 5000, "timeout_ms": 2000 },
+  "rate_limit": { "rps": 2, "burst": 5 },
+  "clients": [ { "name": "alice", "key": "demo-key-alice" } ],
+  "guard": { "block_injection": true, "redact_pii": true }
+}
