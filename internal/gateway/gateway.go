@@ -156,6 +156,13 @@ func (g *Gateway) newProxy(b *balancer.Backend, rt http.RoundTripper) *httputil.
 		// text/event-stream and unknown-length bodies, which covers streaming.
 		ModifyResponse: func(res *http.Response) error {
 			res.Header.Set("X-Tollgate-Backend", b.Name)
+			// The gateway already set X-Request-Id on the response; ReverseProxy
+			// adds upstream headers, so an echoed ID would appear twice. Keep a
+			// provider's own, different ID under its own name.
+			if up := res.Header.Get("X-Request-Id"); up != "" && up != res.Request.Header.Get("X-Request-Id") {
+				res.Header.Set("X-Upstream-Request-Id", up)
+			}
+			res.Header.Del("X-Request-Id")
 			st, _ := res.Request.Context().Value(attemptKey{}).(*attempt)
 			if st == nil {
 				return nil

@@ -145,3 +145,21 @@ func TestLegacyPromptAndResponsesInput(t *testing.T) {
 		t.Fatalf("token prompt: blocked=%v err=%v", res.Blocked, err)
 	}
 }
+
+// NVIDIA build API requests carry extra fields; redaction must not drop or alter them.
+func TestRedactionKeepsProviderFields(t *testing.T) {
+	g := &Guard{BlockInjection: true, RedactPII: true}
+	body := `{"model":"nvidia/nemotron-3.5-bolt-e4b","messages":[{"role":"user","content":"I am a@b.co"}],` +
+		`"temperature":1,"top_p":0.95,"max_tokens":1024,"seed":42,"stream":true,"chat_template_kwargs":{"enable_thinking":true}}`
+	res, err := g.Check([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(res.Body)
+	for _, want := range []string{`"I am [REDACTED_EMAIL]"`, `"temperature":1,`, `"top_p":0.95`, `"max_tokens":1024`, `"seed":42`,
+		`"stream":true`, `"chat_template_kwargs":{"enable_thinking":true}`, `"model":"nvidia/nemotron-3.5-bolt-e4b"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s in %s", want, out)
+		}
+	}
+}

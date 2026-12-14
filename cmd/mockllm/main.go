@@ -31,6 +31,9 @@ func main() {
 			StreamOptions struct {
 				IncludeUsage bool `json:"include_usage"`
 			} `json:"stream_options"`
+			ChatTemplateKwargs struct { // NVIDIA build API: reasoning models think first
+				EnableThinking bool `json:"enable_thinking"`
+			} `json:"chat_template_kwargs"`
 			Messages []struct {
 				Role    string `json:"role"`
 				Content any    `json:"content"`
@@ -53,19 +56,27 @@ func main() {
 		}
 		reply := fmt.Sprintf("Hello from %s. You said: %s", *name, lastUser)
 		words := strings.Fields(reply)
+		var thinking []string
+		if req.ChatTemplateKwargs.EnableThinking {
+			thinking = strings.Fields("The user wants a reply. I am a mock, so I will echo their message.")
+		}
 
 		time.Sleep(*latency)
 		w.Header().Set("X-Mock-Upstream", *name)
-		usage := map[string]int{"prompt_tokens": promptWords, "completion_tokens": len(words),
-			"total_tokens": promptWords + len(words)}
+		completion := len(words) + len(thinking)
+		usage := map[string]int{"prompt_tokens": promptWords, "completion_tokens": completion,
+			"total_tokens": promptWords + completion}
 
 		if !req.Stream {
 			w.Header().Set("Content-Type", "application/json")
+			msg := map[string]string{"role": "assistant", "content": reply}
+			if len(thinking) > 0 {
+				msg["reasoning_content"] = strings.Join(thinking, " ")
+			}
 			json.NewEncoder(w).Encode(map[string]any{
 				"id": "chatcmpl-mock", "object": "chat.completion", "model": "mock-llm",
-				"choices": []any{map[string]any{"index": 0, "finish_reason": "stop",
-					"message": map[string]string{"role": "assistant", "content": reply}}},
-				"usage": usage,
+				"choices": []any{map[string]any{"index": 0, "finish_reason": "stop", "message": msg}},
+				"usage":   usage,
 			})
 			return
 		}
@@ -73,10 +84,18 @@ func main() {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		flusher := w.(http.Flusher)
+		type token struct{ field, text string }
+		var tokens []token
+		for _, word := range thinking {
+			tokens = append(tokens, token{"reasoning_content", word + " "})
+		}
 		for _, word := range words {
+			tokens = append(tokens, token{"content", word + " "})
+		}
+		for _, tok := range tokens {
 			chunk, _ := json.Marshal(map[string]any{
 				"id": "chatcmpl-mock", "object": "chat.completion.chunk", "model": "mock-llm",
-				"choices": []any{map[string]any{"index": 0, "delta": map[string]string{"content": word + " "}}},
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]string{tok.field: tok.text}}},
 			})
 			fmt.Fprintf(w, "data: %s\n\n", chunk)
 			flusher.Flush()

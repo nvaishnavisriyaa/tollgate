@@ -8,7 +8,7 @@ Tollgate sits between applications and LLM providers. Every request goes through
 - **Guardrails**: blocks common prompt-injection attempts and redacts PII (email, phone, card numbers, Aadhaar) *before* the prompt leaves your network. Covers chat completions (`messages`), legacy completions (`prompt`) and the Responses API (`input`, `instructions`), including multi-part content
 - **Key isolation**: clients use gateway keys; provider keys never leave the gateway
 - **Streaming**: Server-Sent Events are passed through token by token, with token usage read from the stream as it passes
-- **Observability**: Prometheus `/metrics` (requests, latency histogram, failovers, tokens, guard blocks, backend health), plus an `X-Request-Id` that is kept from the client (or generated), sent upstream, returned and logged
+- **Observability**: Prometheus `/metrics` (requests, latency histogram, failovers, tokens, guard blocks, backend health), plus an `X-Request-Id` that is kept from the client (or generated), sent upstream, returned once and logged (a provider's own, different ID is returned as `X-Upstream-Request-Id`)
 - **Ops**: Docker, docker-compose, Kubernetes manifests, GitHub Actions CI, graceful shutdown
 
 It's written in Go using only the standard library, and works with any OpenAI-compatible API (NVIDIA build API, OpenAI, Groq, vLLM, Ollama).
@@ -74,10 +74,20 @@ export NVIDIA_API_KEY=nvapi-...
 ./bin/mockllm -addr :9001 &                  # fallback if NVIDIA is unreachable
 ./bin/gateway -config configs/nvidia.json
 curl localhost:8080/v1/chat/completions -H 'Authorization: Bearer demo-key-alice' \
-  -d '{"model":"nvidia/nemotron-3.5-lightning-30b-a3b","messages":[{"role":"user","content":"hi"}]}'
+  -d '{"model":"nvidia/nemotron-3.5-bolt-e4b","messages":[{"role":"user","content":"hi"}]}'
 ```
 
 On Windows PowerShell, set the key with `$env:NVIDIA_API_KEY = "nvapi-..."`. To see which models are available, run `curl https://integrate.api.nvidia.com/v1/models`. The free tier allows about 40 requests a minute, so `configs/nvidia.json` limits clients to 0.5 req/s with a burst of 5. If NVIDIA is down, requests fail over to the mock, which answers any model ID with a canned reply.
+
+**Python client.** [`examples/nvidia_client.py`](examples/nvidia_client.py) is NVIDIA's sample request (streaming, with the model's thinking turned on via `chat_template_kwargs`) pointed at the gateway. It sends the *gateway* key, so the NVIDIA key stays on the gateway's machine. It prints the model's thinking and then its answer as they stream in, and asks for a final usage chunk so the gateway can count tokens:
+
+```bash
+pip install requests
+python examples/nvidia_client.py "Which number is larger, 9.11 or 9.8?"
+python examples/nvidia_client.py --no-stream --no-thinking "hi"
+```
+
+`TOLLGATE_URL`, `TOLLGATE_KEY` and `MODEL` override the defaults. The mock imitates thinking output too, so the script can be tried without a key against `configs/local.json`. (NVIDIA's own sample sends `"Bearer $NVIDIA_API_KEY"`, a literal string in Python, which gets a 401; the example reads the key from the environment instead.)
 
 ## Benchmark
 

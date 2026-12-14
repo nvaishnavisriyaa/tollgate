@@ -180,3 +180,25 @@ func TestFailoverMetricOnlyWhenRetried(t *testing.T) {
 		t.Fatalf("failover not counted:\n%s", m)
 	}
 }
+
+// Providers such as NVIDIA echo X-Request-Id; the client must still see it once.
+func TestRequestIDNotDuplicatedWhenEchoed(t *testing.T) {
+	gw := singleBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-Id", r.Header.Get("X-Request-Id"))
+	}, nil)
+	rr := do(gw, "k-alice", chatBody)
+	if ids := rr.Header().Values("X-Request-Id"); len(ids) != 1 {
+		t.Fatalf("X-Request-Id sent %d times: %v", len(ids), ids)
+	}
+
+	gw = singleBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-Id", "provider-own-id")
+	}, nil)
+	rr = do(gw, "k-alice", chatBody)
+	if ids := rr.Header().Values("X-Request-Id"); len(ids) != 1 || ids[0] == "provider-own-id" {
+		t.Fatalf("gateway ID should win: %v", ids)
+	}
+	if got := rr.Header().Get("X-Upstream-Request-Id"); got != "provider-own-id" {
+		t.Fatalf("provider's own ID should be kept, got %q", got)
+	}
+}
