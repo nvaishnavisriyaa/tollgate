@@ -11,7 +11,7 @@ Tollgate sits between applications and LLM providers. Every request goes through
 - **Observability**: Prometheus `/metrics` (requests, latency histogram, failovers, tokens, guard blocks, backend health), plus an `X-Request-Id` that is kept from the client (or generated), sent upstream, returned and logged
 - **Ops**: Docker, docker-compose, Kubernetes manifests, GitHub Actions CI, graceful shutdown
 
-It's written in Go using only the standard library, and works with any OpenAI-compatible API (Groq, OpenAI, vLLM, Ollama).
+It's written in Go using only the standard library, and works with any OpenAI-compatible API (NVIDIA build API, OpenAI, Groq, vLLM, Ollama).
 
 ```
                         ┌──────────────────────── Tollgate ────────────────────────┐
@@ -65,15 +65,19 @@ curl localhost:8080/metrics
 
 **Failover demo:** start a load test (`make bench`), kill one mock mid-run, and every request should still succeed. Then restart the mock: the health checker brings it back after two good probes.
 
-### With a real provider
+### With a real provider (NVIDIA build API)
+
+Get a free API key (it starts with `nvapi-`) from [build.nvidia.com](https://build.nvidia.com). The endpoint is OpenAI-compatible, so the gateway needs only config. The key is read from an environment variable and only ever sent to NVIDIA; clients still use their gateway key.
 
 ```bash
-export GROQ_API_KEY=...
-./bin/mockllm -addr :9001 &                  # fallback if Groq is unreachable
-./bin/gateway -config configs/groq.json
+export NVIDIA_API_KEY=nvapi-...
+./bin/mockllm -addr :9001 &                  # fallback if NVIDIA is unreachable
+./bin/gateway -config configs/nvidia.json
 curl localhost:8080/v1/chat/completions -H 'Authorization: Bearer demo-key-alice' \
-  -d '{"model":"llama-3.1-8b-instant","messages":[{"role":"user","content":"hi"}]}'
+  -d '{"model":"nvidia/nemotron-3.5-lightning-30b-a3b","messages":[{"role":"user","content":"hi"}]}'
 ```
+
+On Windows PowerShell, set the key with `$env:NVIDIA_API_KEY = "nvapi-..."`. To see which models are available, run `curl https://integrate.api.nvidia.com/v1/models`. The free tier allows about 40 requests a minute, so `configs/nvidia.json` limits clients to 0.5 req/s with a burst of 5. If NVIDIA is down, requests fail over to the mock, which answers any model ID with a canned reply.
 
 ## Benchmark
 
