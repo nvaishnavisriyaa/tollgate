@@ -46,7 +46,9 @@ func main() {
 				log.Warn("upstream key env var is empty", "upstream", u.Name, "env", u.APIKeyEnv)
 			}
 		}
-		backends = append(backends, balancer.NewBackend(u.Name, parsed, key))
+		b := balancer.NewBackend(u.Name, parsed, key)
+		b.Models, b.Fallback = u.Models, u.Fallback
+		backends = append(backends, b)
 	}
 	pool := &balancer.Pool{Backends: backends, Strategy: strategy}
 
@@ -65,7 +67,8 @@ func main() {
 
 	var clients []gateway.ClientSpec
 	for _, c := range cfg.Clients {
-		clients = append(clients, gateway.ClientSpec{Name: c.Name, Key: c.Key, RPS: c.RPS, Burst: c.Burst})
+		clients = append(clients, gateway.ClientSpec{Name: c.Name, Key: c.Key, RPS: c.RPS, Burst: c.Burst,
+			Models: c.Models, DailyTokenBudget: float64(c.DailyTokenBudget)})
 	}
 	gw := gateway.New(gateway.Options{
 		Pool:         pool,

@@ -4,6 +4,7 @@ package balancer
 import (
 	"fmt"
 	"net/url"
+	"strings"
 	"sync/atomic"
 )
 
@@ -12,6 +13,12 @@ type Backend struct {
 	Name   string
 	URL    *url.URL
 	APIKey string // injected as the upstream Authorization header; never sent to clients
+
+	// Models lists the model IDs this backend serves; empty means any.
+	// A pattern ending in "*" matches by prefix ("nvidia/*"), "*" matches all.
+	Models []string
+	// Fallback backends get traffic only when no primary backend can take it.
+	Fallback bool
 
 	healthy atomic.Bool
 	active  atomic.Int64 // in-flight requests, used by least-connections
@@ -24,6 +31,23 @@ func NewBackend(name string, u *url.URL, apiKey string) *Backend {
 }
 
 func (b *Backend) Healthy() bool { return b.healthy.Load() }
+
+// Serves reports whether the backend serves model. A request with no model
+// (such as GET /v1/models) can go to any backend.
+func (b *Backend) Serves(model string) bool {
+	return len(b.Models) == 0 || model == "" || MatchModel(b.Models, model)
+}
+
+// MatchModel reports whether model matches any of the patterns: an exact ID,
+// a prefix ending in "*", or "*" for everything.
+func MatchModel(patterns []string, model string) bool {
+	for _, p := range patterns {
+		if p == model || (strings.HasSuffix(p, "*") && strings.HasPrefix(model, p[:len(p)-1])) {
+			return true
+		}
+	}
+	return false
+}
 
 // SetHealthy updates the state and reports whether it changed.
 func (b *Backend) SetHealthy(v bool) bool { return b.healthy.Swap(v) != v }
@@ -96,7 +120,36 @@ type Pool struct {
 	Strategy Strategy
 }
 
-func (p *Pool) Pick(skip func(*Backend) bool) *Backend { return p.Strategy.Pick(p.Backends, skip) }
+// Pick chooses a backend, preferring primaries: fallback backends are used
+// only when no primary backend is healthy and allowed by skip.
+func (p *Pool) Pick(skip func(*Backend) bool) *Backend {
+	skipped := func(b *Backend) bool { return skip != nil && skip(b) }
+	if b := p.Strategy.Pick(p.Backends, func(b *Backend) bool { return b.Fallback || skipped(b) }); b != nil {
+		return b
+	}
+	return p.Strategy.Pick(p.Backends, func(b *Backend) bool { return !b.Fallback || skipped(b) })
+}
+
+// Available reports whether any healthy backend is allowed by skip. Unlike
+// Pick, it does not advance the strategy, so it is safe for lookahead.
+func (p *Pool) Available(skip func(*Backend) bool) bool {
+	for _, b := range p.Backends {
+		if eligible(b, skip) {
+			return true
+		}
+	}
+	return false
+}
+
+// Serves reports whether any backend, healthy or not, serves model.
+func (p *Pool) Serves(model string) bool {
+	for _, b := range p.Backends {
+		if b.Serves(model) {
+			return true
+		}
+	}
+	return false
+}
 
 func (p *Pool) AnyHealthy() bool {
 	for _, b := range p.Backends {

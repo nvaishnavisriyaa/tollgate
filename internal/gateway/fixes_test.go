@@ -137,7 +137,7 @@ func TestCountsTokensInGzipResponse(t *testing.T) {
 	if !bytes.Equal(rr.Body.Bytes(), zipped.Bytes()) {
 		t.Fatal("compressed body must be passed through unchanged")
 	}
-	if m := scrape(t, gw); !strings.Contains(m, `tollgate_tokens_total{client="alice",backend="a"} 42`) {
+	if m := scrape(t, gw); !strings.Contains(m, `tollgate_tokens_total{client="alice",backend="a",model="m"} 42`) {
 		t.Fatalf("gzip tokens not counted:\n%s", m)
 	}
 }
@@ -153,7 +153,7 @@ func TestCountsTokensInStream(t *testing.T) {
 	if !strings.Contains(rr.Body.String(), "[DONE]") {
 		t.Fatalf("stream not passed through: %q", rr.Body)
 	}
-	if m := scrape(t, gw); !strings.Contains(m, `tollgate_tokens_total{client="alice",backend="a"} 9`) {
+	if m := scrape(t, gw); !strings.Contains(m, `tollgate_tokens_total{client="alice",backend="a",model="unknown"} 9`) {
 		t.Fatalf("streamed tokens not counted:\n%s", m)
 	}
 }

@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -62,5 +63,71 @@ func TestSkipExcludesTriedBackends(t *testing.T) {
 	got := lc.Pick(bs, func(b *Backend) bool { return b.Name == "a" })
 	if got.Name != "b" {
 		t.Fatalf("expected b, got %s", got.Name)
+	}
+}
+
+func TestFallbackOnlyWhenNoPrimary(t *testing.T) {
+	bs := backends("primary", "backup")
+	bs[1].Fallback = true
+	p := &Pool{Backends: bs, Strategy: &RoundRobin{}}
+	for i := 0; i < 6; i++ {
+		if got := p.Pick(nil).Name; got != "primary" {
+			t.Fatalf("pick %d went to %s while the primary is healthy", i, got)
+		}
+	}
+	bs[0].SetHealthy(false)
+	if got := p.Pick(nil); got == nil || got.Name != "backup" {
+		t.Fatalf("expected the fallback when the primary is down, got %v", got)
+	}
+	bs[0].SetHealthy(true)
+	if got := p.Pick(func(b *Backend) bool { return b.Name == "primary" }); got == nil || got.Name != "backup" {
+		t.Fatalf("expected the fallback when the primary is skipped, got %v", got)
+	}
+}
+
+func TestModelRouting(t *testing.T) {
+	bs := backends("nv", "oa", "any")
+	bs[0].Models = []string{"nvidia/*", "meta/llama-3.1-8b-instruct"}
+	bs[1].Models = []string{"gpt-4o"}
+	cases := map[string][]string{
+		"nvidia/nemotron-3.5-bolt-e4b": {"nv", "any"},
+		"meta/llama-3.1-8b-instruct":   {"nv", "any"},
+		"meta/llama-3.1-70b-instruct":  {"any"},
+		"gpt-4o":                       {"oa", "any"},
+		"gpt-4o-mini":                  {"any"}, // exact IDs do not match by prefix
+		"":                             {"nv", "oa", "any"},
+	}
+	for model, want := range cases {
+		var got []string
+		for _, b := range bs {
+			if b.Serves(model) {
+				got = append(got, b.Name)
+			}
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%q served by %v, want %v", model, got, want)
+		}
+	}
+	p := &Pool{Backends: bs[:2], Strategy: &RoundRobin{}}
+	if p.Serves("claude") || !p.Serves("gpt-4o") {
+		t.Fatal("Pool.Serves is wrong")
+	}
+	if !MatchModel([]string{"*"}, "anything") {
+		t.Fatal(`"*" should match every model`)
+	}
+}
+
+func TestAvailableDoesNotAdvance(t *testing.T) {
+	bs := backends("a", "b")
+	p := &Pool{Backends: bs, Strategy: &RoundRobin{}}
+	first := p.Pick(nil).Name
+	p.Available(nil)
+	p.Available(nil)
+	if second := p.Pick(nil).Name; second == first {
+		t.Fatal("Available must not move the round-robin position")
+	}
+	bs[0].SetHealthy(false)
+	if p.Available(func(b *Backend) bool { return b.Name == "b" }) {
+		t.Fatal("no healthy, unskipped backend is left")
 	}
 }

@@ -69,6 +69,9 @@ func TestValidation(t *testing.T) {
 		"duplicate key":      `{"upstreams":[{"name":"a","url":"http://a"}],"clients":[{"name":"c","key":"k"},{"name":"d","key":"k"}]}`,
 		"missing key":        `{"upstreams":[{"name":"a","url":"http://a"}],"clients":[{"name":"c"}]}`,
 		"unnamed client":     `{"upstreams":[{"name":"a","url":"http://a"}],"clients":[{"key":"k"}]}`,
+		"bad model pattern":  `{"upstreams":[{"name":"a","url":"http://a","models":["nv*/x"]}],"clients":[{"name":"c","key":"k"}]}`,
+		"empty client model": `{"upstreams":[{"name":"a","url":"http://a"}],"clients":[{"name":"c","key":"k","models":[""]}]}`,
+		"negative budget":    `{"upstreams":[{"name":"a","url":"http://a"}],"clients":[{"name":"c","key":"k","daily_token_budget":-1}]}`,
 	}
 	for name, body := range cases {
 		if _, err := Load(write(t, body)); err == nil {

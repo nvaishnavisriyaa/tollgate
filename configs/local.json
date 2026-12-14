@@ -17,7 +17,8 @@
   "rate_limit": { "rps": 5, "burst": 10 },
   "clients": [
     { "name": "alice", "key": "demo-key-alice" },
-    { "name": "loadtest", "key": "demo-key-loadtest", "rps": 100000, "burst": 100000 }
+    { "name": "loadtest", "key": "demo-key-loadtest", "rps": 100000, "burst": 100000 },
+    { "name": "intern", "key": "demo-key-intern", "models": ["mock-*"], "daily_token_budget": 100 }
   ],
   "guard": { "block_injection": true, "redact_pii": true }
 }

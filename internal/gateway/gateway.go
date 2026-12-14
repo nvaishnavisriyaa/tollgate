@@ -11,11 +11,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httputil"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +33,11 @@ type ClientSpec struct {
 	Key   string
 	RPS   float64
 	Burst int
+	// Models limits which models the client may call (same patterns as
+	// balancer.MatchModel); empty means any.
+	Models []string
+	// DailyTokenBudget caps the tokens the client may use per UTC day; 0 means unlimited.
+	DailyTokenBudget float64
 }
 
 type Options struct {
@@ -46,6 +53,8 @@ type Options struct {
 type client struct {
 	name   string
 	bucket *ratelimit.Bucket
+	budget *ratelimit.Budget
+	models []string
 }
 
 type Gateway struct {
@@ -70,8 +79,11 @@ type Gateway struct {
 
 // attempt carries per-try state from the ReverseProxy callbacks back to ServeHTTP.
 type attempt struct {
-	client string
-	err    error
+	client   *client
+	model    string
+	canRetry bool  // another backend could take the request if this one declines
+	declined int   // status of a 429/503 the gateway retried elsewhere instead of returning
+	err      error // set by ErrorHandler; nil means the response went to the client
 }
 
 type attemptKey struct{}
@@ -101,18 +113,32 @@ func New(o Options) *Gateway {
 	}
 	now := time.Now()
 	for _, c := range o.Clients {
-		g.clients[sha256.Sum256([]byte(c.Key))] = &client{name: c.Name, bucket: ratelimit.NewBucket(c.RPS, c.Burst, now)}
+		g.clients[sha256.Sum256([]byte(c.Key))] = &client{
+			name:   c.Name,
+			bucket: ratelimit.NewBucket(c.RPS, c.Burst, now),
+			budget: ratelimit.NewBudget(c.DailyTokenBudget),
+			models: c.Models,
+		}
 	}
 
-	g.requests = g.reg.NewCounterVec("tollgate_requests_total", "Requests handled, by backend and status code.", "backend", "code")
+	g.requests = g.reg.NewCounterVec("tollgate_requests_total", "Requests handled, by client, backend and status code.", "client", "backend", "code")
 	g.latency = g.reg.NewHistogram("tollgate_request_duration_seconds", "End-to-end request latency through the gateway.",
 		[]float64{.001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30})
 	g.upstreamErr = g.reg.NewCounterVec("tollgate_upstream_errors_total", "Connection-level errors talking to a backend.", "backend")
-	g.failovers = g.reg.NewCounterVec("tollgate_failovers_total", "Requests retried on another backend after an upstream error.", "from_backend")
-	g.limited = g.reg.NewCounterVec("tollgate_ratelimited_total", "Requests rejected with 429.", "client")
+	g.failovers = g.reg.NewCounterVec("tollgate_failovers_total", "Requests retried on another backend after a connection error or a 429/503.", "from_backend")
+	g.limited = g.reg.NewCounterVec("tollgate_ratelimited_total", "Requests rejected with 429, by client and reason (rate or token budget).", "client", "reason")
 	g.blocked = g.reg.NewCounterVec("tollgate_guard_blocked_total", "Requests blocked by guardrails.", "reason")
 	g.redactions = g.reg.NewCounterVec("tollgate_pii_redactions_total", "PII values redacted before reaching a backend.", "type")
-	g.tokens = g.reg.NewCounterVec("tollgate_tokens_total", "LLM tokens reported by backends (JSON and streaming responses).", "client", "backend")
+	g.tokens = g.reg.NewCounterVec("tollgate_tokens_total", "LLM tokens reported by backends (JSON and streaming responses).", "client", "backend", "model")
+	g.reg.NewGaugeFunc("tollgate_client_tokens_today", "Tokens each client has used since UTC midnight (counted against daily_token_budget).", []string{"client"}, func() []metrics.Sample {
+		now := time.Now()
+		var s []metrics.Sample
+		for _, c := range g.clients {
+			s = append(s, metrics.Sample{LabelValues: []string{c.name}, Value: c.budget.Used(now)})
+		}
+		sort.Slice(s, func(i, j int) bool { return s[i].LabelValues[0] < s[j].LabelValues[0] })
+		return s
+	})
 	g.reg.NewGaugeFunc("tollgate_backend_healthy", "1 if the backend is healthy.", []string{"backend"}, func() []metrics.Sample {
 		var s []metrics.Sample
 		for _, b := range g.pool.Backends {
@@ -167,12 +193,20 @@ func (g *Gateway) newProxy(b *balancer.Backend, rt http.RoundTripper) *httputil.
 			if st == nil {
 				return nil
 			}
+			// A 429 or 503 means the provider did not process the request, so
+			// it is safe to send it elsewhere (no double billing). Returning an
+			// error hands the request back to ServeHTTP without writing anything.
+			if st.canRetry && (res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable) {
+				st.declined = res.StatusCode
+				return fmt.Errorf("upstream returned %d", res.StatusCode)
+			}
+			record := func(n float64) { g.recordTokens(st, b.Name, n) }
 			ct := res.Header.Get("Content-Type")
 			switch {
 			case strings.HasPrefix(ct, "application/json"):
-				g.countTokens(res, st.client, b.Name)
+				g.countTokens(res, record)
 			case strings.HasPrefix(ct, "text/event-stream") && res.Header.Get("Content-Encoding") == "":
-				res.Body = newUsageScanner(res.Body, func(n float64) { g.tokens.Add(n, st.client, b.Name) })
+				res.Body = newUsageScanner(res.Body, record)
 			}
 			return nil
 		},
@@ -188,9 +222,19 @@ func (g *Gateway) newProxy(b *balancer.Backend, rt http.RoundTripper) *httputil.
 	}
 }
 
+// recordTokens adds a response's token usage to the metrics and the client's daily budget.
+func (g *Gateway) recordTokens(st *attempt, backend string, n float64) {
+	model := st.model
+	if model == "" {
+		model = "unknown"
+	}
+	g.tokens.Add(n, st.client.name, backend, model)
+	st.client.budget.Add(n, time.Now())
+}
+
 // countTokens reads usage.total_tokens from a JSON response and puts the body back.
 // Bodies over the limit, or that fail to read, are passed through untouched.
-func (g *Gateway) countTokens(res *http.Response, clientName, backend string) {
+func (g *Gateway) countTokens(res *http.Response, record func(float64)) {
 	const limit = 4 << 20
 	if res.ContentLength > limit {
 		return
@@ -223,7 +267,7 @@ func (g *Gateway) countTokens(res *http.Response, clientName, backend string) {
 		}
 	}
 	if n := usageTokens(body); n > 0 {
-		g.tokens.Add(n, clientName, backend)
+		record(n)
 	}
 }
 
@@ -238,7 +282,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			code = 499 // client went away before we responded
 		}
 		dur := time.Since(start)
-		g.requests.Inc(backendName, strconv.Itoa(code))
+		g.requests.Inc(clientName, backendName, strconv.Itoa(code))
 		g.latency.Observe(dur.Seconds())
 		if g.accessLog {
 			g.log.Info("request", "id", r.Header.Get("X-Request-Id"), "method", r.Method, "path", r.URL.Path, "client", clientName,
@@ -264,9 +308,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 2. Rate limit per client.
 	if allowed, wait := c.bucket.Allow(time.Now()); !allowed {
-		g.limited.Inc(c.name)
+		g.limited.Inc(c.name, "rate")
 		rec.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
 		writeError(rec, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded for client "+c.name)
+		return
+	}
+	if over, wait := c.budget.Exceeded(time.Now()); over {
+		g.limited.Inc(c.name, "token_budget")
+		rec.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+		writeError(rec, http.StatusTooManyRequests, "token_budget_exceeded", "daily token budget used up for client "+c.name+"; it resets at 00:00 UTC")
 		return
 	}
 
@@ -301,16 +351,29 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body = res.Body
 	}
 
-	// 5. Pick a backend and proxy; on a connection-level error, mark it down and try the next.
-	if !g.pool.AnyHealthy() {
-		writeError(rec, http.StatusServiceUnavailable, "no_healthy_upstream", "all backends are unhealthy")
+	// 5. Model policy: is the client allowed this model, and does any backend serve it?
+	model := requestModel(r, body)
+	if model != "" && len(c.models) > 0 && !balancer.MatchModel(c.models, model) {
+		writeError(rec, http.StatusForbidden, "model_not_allowed", "client "+c.name+" may not use model "+model)
 		return
 	}
+	if !g.pool.Serves(model) {
+		writeError(rec, http.StatusNotFound, "model_not_found", "no upstream serves model "+model)
+		return
+	}
+
+	// 6. Pick a backend and proxy. On a connection error, mark it down and try the
+	// next; on a 429/503, try the next without marking it down.
 	tried := map[*balancer.Backend]bool{}
+	unusable := func(b *balancer.Backend) bool { return tried[b] || !b.Serves(model) }
+	if !g.pool.Available(unusable) {
+		writeError(rec, http.StatusServiceUnavailable, "no_healthy_upstream", "no healthy backend serves this request")
+		return
+	}
 	var lastErr error
 	var failed *balancer.Backend
 	for range g.pool.Backends {
-		b := g.pool.Pick(func(b *balancer.Backend) bool { return tried[b] })
+		b := g.pool.Pick(unusable)
 		if b == nil {
 			break
 		}
@@ -320,7 +383,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		tried[b] = true
 		backendName = b.Name
 
-		st := &attempt{client: c.name}
+		st := &attempt{client: c, model: model, canRetry: g.pool.Available(unusable)}
 		out := r.WithContext(context.WithValue(r.Context(), attemptKey{}, st))
 		out.Body = io.NopCloser(bytes.NewReader(body))
 		out.ContentLength = int64(len(body))
@@ -336,6 +399,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return // the client disconnected; not the backend's fault
 		}
 		lastErr, failed = st.err, b
+		if st.declined != 0 {
+			// Busy or overloaded, not broken: try elsewhere but keep it in rotation.
+			g.log.Warn("backend declined request, failing over", "backend", b.Name, "status", st.declined)
+			continue
+		}
 		g.upstreamErr.Inc(b.Name)
 		if b.SetHealthy(false) { // passive health check: stop sending traffic now
 			g.log.Warn("backend down", "backend", b.Name, "reason", "upstream error", "err", st.err)
@@ -355,6 +423,18 @@ func (g *Gateway) forward(b *balancer.Backend, w http.ResponseWriter, r *http.Re
 	b.Acquire()
 	defer b.Release()
 	g.proxies[b].ServeHTTP(w, r)
+}
+
+// requestModel returns the "model" field of a JSON request body, if any.
+func requestModel(r *http.Request, body []byte) string {
+	if r.Method != http.MethodPost || len(body) == 0 {
+		return ""
+	}
+	var v struct {
+		Model string `json:"model"`
+	}
+	json.Unmarshal(body, &v) // a non-JSON body simply has no model
+	return v.Model
 }
 
 // guarded reports whether a request carries a prompt the guardrails must inspect.

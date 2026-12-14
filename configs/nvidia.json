@@ -4,10 +4,13 @@
   "access_log": true,
   "upstreams": [
     { "name": "nvidia", "url": "https://integrate.api.nvidia.com", "api_key_env": "NVIDIA_API_KEY" },
-    { "name": "mock-fallback", "url": "http://127.0.0.1:9001" }
+    { "name": "mock-fallback", "url": "http://127.0.0.1:9001", "fallback": true }
   ],
   "health_check": { "path": "/v1/models", "interval_ms": 10000, "timeout_ms": 3000 },
   "rate_limit": { "rps": 0.5, "burst": 5 },
-  "clients": [ { "name": "alice", "key": "demo-key-alice" } ],
+  "clients": [
+    { "name": "alice", "key": "demo-key-alice", "daily_token_budget": 200000 },
+    { "name": "intern", "key": "demo-key-intern", "models": ["nvidia/nemotron-3.5-*"], "daily_token_budget": 5000 }
+  ],
   "guard": { "block_injection": true, "redact_pii": true }
 }

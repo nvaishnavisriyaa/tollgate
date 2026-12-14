@@ -2,9 +2,10 @@
 
 Tollgate sits between applications and LLM providers. Every request goes through it, and it adds the controls that teams need once AI traffic reaches production:
 
-- **Load balancing** across providers (round robin or least connections)
-- **Health checks and failover**: active probes, plus passive detection on live traffic; a request that hits a dead backend is retried on another one
-- **Per-client rate limiting** (token bucket) with `429` and `Retry-After`
+- **Load balancing** across providers (round robin or least connections), with **fallback** upstreams that only get traffic when every primary is unavailable
+- **Model-aware routing**: each upstream lists the models it serves (`"nvidia/*"`), so a request only goes to a provider that has its model
+- **Health checks and failover**: active probes, plus passive detection on live traffic; a request that hits a dead backend, or a provider's `429`/`503`, is retried on another one
+- **Per-client controls**: rate limiting (token bucket), a **daily token budget**, and a **model allowlist**, each answered with a clear error (`429` + `Retry-After`, or `403`)
 - **Guardrails**: blocks common prompt-injection attempts and redacts PII (email, phone, card numbers, Aadhaar) *before* the prompt leaves your network. Covers chat completions (`messages`), legacy completions (`prompt`) and the Responses API (`input`, `instructions`), including multi-part content
 - **Key isolation**: clients use gateway keys; provider keys never leave the gateway
 - **Streaming**: Server-Sent Events are passed through token by token, with token usage read from the stream as it passes
@@ -59,7 +60,12 @@ curl -N $URL -H "$H" -d '{"stream":true,"stream_options":{"include_usage":true},
 # Rate limit: alice gets 5 req/s with a burst of 10
 for i in $(seq 15); do curl -s -o /dev/null -w '%{http_code} ' $URL -H "$H" -d '{"messages":[]}'; done
 
-# Metrics
+# Model allowlist and token budget: "intern" may only use mock-* models, 100 tokens a day
+I='Authorization: Bearer demo-key-intern'
+curl $URL -H "$I" -d '{"model":"gpt-4o","messages":[]}'                       # 403 model_not_allowed
+for i in $(seq 12); do curl -s -o /dev/null -w '%{http_code} ' $URL -H "$I" -d '{"model":"mock-llm","messages":[{"role":"user","content":"hello there friend"}]}'; done   # ...200 429
+
+# Metrics (per client, per backend, per model)
 curl localhost:8080/metrics
 ```
 
@@ -121,6 +127,12 @@ The p50/p99 difference is the overhead the gateway adds. The load generator, moc
 
 **Token counting never changes the response.** JSON bodies up to 4 MB are buffered to read `usage` (gzip-encoded bodies are decompressed into a copy for counting); anything larger is streamed through untouched. For SSE, a scanner watches `data:` lines as they pass (bounded memory, oversized lines are skipped) and records the last `usage` seen when the stream ends, which handles OpenAI's final usage chunk, Groq's `x_groq.usage`, and providers that send a running total.
 
+**Routing: primaries, fallbacks and models.** An upstream with `"models"` only receives requests whose `model` matches (an exact ID, a prefix ending in `*`, or `*`); an upstream without it serves anything. If no upstream serves the model the client gets `404 model_not_found`; if some do but none is healthy, `503`, never an answer from the wrong provider. Upstreams marked `"fallback": true` are skipped while any primary can take the request. In `configs/nvidia.json` this keeps the mock for outages only, instead of answering every other request.
+
+**Provider 429/503 fails over, but carefully.** Both mean the provider did not process the request, so sending it elsewhere cannot bill twice. The gateway only does this if another eligible backend exists; otherwise the provider's own response, `Retry-After` included, goes to the client. A busy backend is not marked unhealthy, since it isn't broken.
+
+**Token budgets.** Usage is only known after a response, so the budget is checked before each request and the request that crosses it is allowed to finish. Budgets reset at 00:00 UTC, and `tollgate_client_tokens_today` shows where each client stands.
+
 **Token bucket.** Each client has its own bucket and its own mutex, so clients never contend with each other. The bucket refills lazily from elapsed time, with no background goroutine. `burst` allows short spikes while `rps` caps the sustained rate.
 
 **Streaming.** `httputil.ReverseProxy` flushes `text/event-stream` responses immediately. The status-recording wrapper implements `Unwrap()` so `http.ResponseController` can still reach the real `Flush`. A test checks that the first chunk arrives before the upstream finishes. The server deliberately sets no `WriteTimeout`, because it would cut off long streams.
@@ -131,10 +143,11 @@ The p50/p99 difference is the overhead the gateway adds. The load generator, moc
 
 ## Limitations and next steps
 
-- **Rate limits are per replica.** With 2 replicas a client effectively gets 2× its limit. The fix is a shared store (Redis, `INCR` + `EXPIRE` or a Lua token bucket).
+- **Rate limits and token budgets are per replica, in memory.** With 2 replicas a client effectively gets 2× its limits, and a restart resets today's budget. The fix is a shared store (Redis, `INCR` + `EXPIRE` or a Lua token bucket).
 - **The guardrails are regex-based.** They catch common attacks and obvious PII but are easy to bypass (paraphrasing, other languages, base64). The next step is a classifier model in the same middleware slot.
 - **Streaming token counts depend on the provider.** OpenAI only reports usage in a stream when the client sets `stream_options.include_usage`; the gateway does not add it, because that adds an extra chunk that some clients don't expect.
-- Possible additions: per-team token budgets, response caching, a circuit breaker with half-open probing, TLS termination, OpenTelemetry tracing.
+- **Config is read at startup.** Changing keys, budgets or upstreams needs a restart (a rolling restart in Kubernetes); there is no admin API.
+- Possible additions: response caching, a circuit breaker with half-open probing, cost in currency (price per model), TLS termination, OpenTelemetry tracing.
 
 ## Layout
 
