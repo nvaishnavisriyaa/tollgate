@@ -141,11 +141,36 @@ The p50/p99 difference is the overhead the gateway adds. The load generator, moc
 
 **Readiness vs liveness.** `/healthz` only says the process is alive. `/readyz` fails when no upstream is healthy, so Kubernetes stops routing to the pod without restarting it, since a restart wouldn't fix a provider outage.
 
+## Failure-proofing
+
+Every control is meant to **fail closed**: when the gateway cannot be sure a request is allowed, it refuses it. Each item below has a test that attacks it (`internal/gateway/attack_test.go`).
+
+| Threat | Defence |
+|---|---|
+| **Parser differentials**: show the gateway one request and the provider another | Bodies must be exactly one JSON value with **no duplicate keys**, no trailing data, and at most 64 levels of nesting (`internal/jsonx`). Keys are matched exactly, as providers do; Go's case-insensitive struct decoding is never used on request fields, so `"Model"` cannot stand in for `"model"`. |
+| Model allowlist bypass | A restricted client must send a JSON string `"model"` on every non-read request (`403 model_required`); multipart uploads and bodies without a model are refused. |
+| Token budget bypass by streaming | For budgeted clients the gateway sets `stream_options.include_usage`. If a successful response still reports no usage, it is charged an **estimate** (4 characters ≈ 1 token, rounded up), shown in `tollgate_tokens_estimated_total`. Errors are never charged. |
+| Indirect prompt injection | Tool results (`role: tool`, `function_call_output`) are checked like user text; PII in tool-call arguments is redacted. |
+| Credential or account smuggling | `X-Api-Key`, `Api-Key`, `OpenAI-Organization`, `OpenAI-Project` and `Cookie` are stripped before proxying; provider `Set-Cookie` is stripped from responses. |
+| Slow-body (slowloris) clients | Request bodies must arrive within 30 s; the deadline is lifted afterwards, so long streams are unaffected. |
+| Bugs | A panic becomes a logged `500 internal_error` (`tollgate_panics_total`) with in-flight counters intact. |
+| Metric explosion | Model labels are capped at 1,000 distinct names (then `other`). |
+| Broken upstreams | Chaos tests drop connections mid-stream, send bad lengths, truncated gzip and hang; in-flight counts always return to zero. |
+| Compressed responses hiding usage | The gateway negotiates compression with providers itself and decompresses, so usage is always readable; clients receive plain responses. |
+| Rate-limiter rounding | `Retry-After` is always at least 1 second (a fuzz test found a case where it could be 0). |
+
+**Fuzzing.** Every parser and limit has a Go fuzz test asserting its invariants: the guard never emits invalid JSON and leaves no detectable PII, the stream scanner never alters bytes and reports at most once, the rate limiter never allows more than `burst + rate × time` even when the clock steps backwards, and config parsing never accepts an invalid config. Run one with:
+
+```bash
+go test -run=XXX -fuzz=FuzzCheck -fuzztime=60s ./internal/guard
+```
+
 ## Limitations and next steps
 
 - **Rate limits and token budgets are per replica, in memory.** With 2 replicas a client effectively gets 2× its limits, and a restart resets today's budget. The fix is a shared store (Redis, `INCR` + `EXPIRE` or a Lua token bucket).
 - **The guardrails are regex-based.** They catch common attacks and obvious PII but are easy to bypass (paraphrasing, other languages, base64). The next step is a classifier model in the same middleware slot.
 - **Streaming token counts depend on the provider.** OpenAI only reports usage in a stream when the client sets `stream_options.include_usage`; the gateway does not add it, because that adds an extra chunk that some clients don't expect.
+- **Budgets are checked before a request, usage is known after it.** A client firing many requests at once can overshoot its budget by up to (concurrent requests × tokens per request). A per-client concurrency limit or reserving `max_tokens` up front would close this.
 - **Config is read at startup.** Changing keys, budgets or upstreams needs a restart (a rolling restart in Kubernetes); there is no admin API.
 - Possible additions: response caching, a circuit breaker with half-open probing, cost in currency (price per model), TLS termination, OpenTelemetry tracing.
 

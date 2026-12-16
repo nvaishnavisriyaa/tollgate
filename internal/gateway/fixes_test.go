@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nvaishnavisriyaa/tollgate/internal/balancer"
 	"github.com/nvaishnavisriyaa/tollgate/internal/guard"
@@ -134,8 +135,10 @@ func TestCountsTokensInGzipResponse(t *testing.T) {
 	req.Header.Set("Accept-Encoding", "gzip")
 	rr := httptest.NewRecorder()
 	gw.ServeHTTP(rr, req)
-	if !bytes.Equal(rr.Body.Bytes(), zipped.Bytes()) {
-		t.Fatal("compressed body must be passed through unchanged")
+	// The gateway's transport negotiates compression with the provider and
+	// decompresses, so it can always read usage; the client gets plain JSON.
+	if rr.Body.String() != `{"usage":{"total_tokens":42}}` || rr.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("want the decompressed body, got %q (Content-Encoding %q)", rr.Body.Bytes(), rr.Header().Get("Content-Encoding"))
 	}
 	if m := scrape(t, gw); !strings.Contains(m, `tollgate_tokens_total{client="alice",backend="a",model="m"} 42`) {
 		t.Fatalf("gzip tokens not counted:\n%s", m)
@@ -200,5 +203,13 @@ func TestRequestIDNotDuplicatedWhenEchoed(t *testing.T) {
 	}
 	if got := rr.Header().Get("X-Upstream-Request-Id"); got != "provider-own-id" {
 		t.Fatalf("provider's own ID should be kept, got %q", got)
+	}
+}
+
+func TestRetryAfterIsNeverZero(t *testing.T) {
+	for wait, want := range map[time.Duration]string{0: "1", time.Nanosecond: "1", 1500 * time.Millisecond: "2", 3 * time.Second: "3"} {
+		if got := retryAfter(wait); got != want {
+			t.Errorf("retryAfter(%v) = %s, want %s", wait, got, want)
+		}
 	}
 }

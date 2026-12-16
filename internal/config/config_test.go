@@ -71,6 +71,10 @@ func TestValidation(t *testing.T) {
 		"unnamed client":     `{"upstreams":[{"name":"a","url":"http://a"}],"clients":[{"key":"k"}]}`,
 		"bad model pattern":  `{"upstreams":[{"name":"a","url":"http://a","models":["nv*/x"]}],"clients":[{"name":"c","key":"k"}]}`,
 		"empty client model": `{"upstreams":[{"name":"a","url":"http://a"}],"clients":[{"name":"c","key":"k","models":[""]}]}`,
+		"duplicate client":   `{"upstreams":[{"name":"a","url":"http://a"}],"clients":[{"name":"c","key":"k1"},{"name":"c","key":"k2"}]}`,
+		"key with space":     `{"upstreams":[{"name":"a","url":"http://a"}],"clients":[{"name":"c","key":"k 1"}]}`,
+		"interval too fast":  minimal + `,"health_check":{"interval_ms":5}}`,
+		"bad listen":         minimal + `,"listen":"8080"}`,
 		"negative budget":    `{"upstreams":[{"name":"a","url":"http://a"}],"clients":[{"name":"c","key":"k","daily_token_budget":-1}]}`,
 	}
 	for name, body := range cases {

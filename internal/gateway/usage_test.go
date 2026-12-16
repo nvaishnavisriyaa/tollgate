@@ -11,7 +11,7 @@ import (
 func readIn(t *testing.T, s string, size int) (string, []float64) {
 	t.Helper()
 	var reports []float64
-	u := newUsageScanner(io.NopCloser(strings.NewReader(s)), func(n float64) { reports = append(reports, n) })
+	u := newUsageScanner(io.NopCloser(strings.NewReader(s)), func(n float64, _ bool) { reports = append(reports, n) })
 	var out strings.Builder
 	buf := make([]byte, size)
 	for {

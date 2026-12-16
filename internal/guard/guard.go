@@ -90,7 +90,7 @@ func (g *Guard) Check(body []byte) (Result, error) {
 	// prompts are written by the application developer.
 	if g.BlockInjection {
 		for _, sg := range segs {
-			if sg.role != "user" {
+			if !untrusted(sg.role) {
 				continue
 			}
 			var hit string
@@ -142,14 +142,35 @@ func segments(req map[string]any) []segment {
 	var segs []segment
 	messages := func(items []any) {
 		for _, m := range items {
-			if msg, ok := m.(map[string]any); ok {
-				if _, ok := msg["content"]; ok {
-					role, _ := msg["role"].(string)
-					if role == "" {
-						role = "user" // Responses API items default to the user role
+			msg, ok := m.(map[string]any)
+			if !ok {
+				continue
+			}
+			role, _ := msg["role"].(string)
+			if role == "" {
+				role = "user" // Responses API items default to the user role
+			}
+			if _, ok := msg["content"]; ok {
+				segs = append(segs, segment{role, msg, "content"})
+			}
+			// Responses API tool results: {"type":"function_call_output","output":"..."}
+			if _, ok := msg["output"].(string); ok {
+				segs = append(segs, segment{"tool", msg, "output"})
+			}
+			// Arguments of tool calls the model made can echo user data back.
+			if calls, ok := msg["tool_calls"].([]any); ok {
+				for _, c := range calls {
+					if call, ok := c.(map[string]any); ok {
+						if fn, ok := call["function"].(map[string]any); ok {
+							if _, ok := fn["arguments"].(string); ok {
+								segs = append(segs, segment{"assistant", fn, "arguments"})
+							}
+						}
 					}
-					segs = append(segs, segment{role, msg, "content"})
 				}
+			}
+			if _, ok := msg["arguments"].(string); ok { // Responses API function_call items
+				segs = append(segs, segment{"assistant", msg, "arguments"})
 			}
 		}
 	}
@@ -169,6 +190,17 @@ func segments(req map[string]any) []segment {
 		segs = append(segs, segment{"system", req, "instructions"})
 	}
 	return segs
+}
+
+// untrusted reports whether text in a role can carry a prompt injection.
+// User text can, and so can tool results (a fetched web page or file is an
+// "indirect" injection). System and developer prompts are the application's.
+func untrusted(role string) bool {
+	switch role {
+	case "user", "tool", "function":
+		return true
+	}
+	return false
 }
 
 // rewrite applies fn to each piece of text in v: a string, or an array of

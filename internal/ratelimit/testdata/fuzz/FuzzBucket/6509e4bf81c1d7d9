@@ -1,0 +1,4 @@
+go test fuzz v1
+float64(13)
+byte('\x06')
+[]byte("00000000<\xb3\f\xeb\xb5\xd6\xdf\v\x9d\xf3%\x9c\xa8")

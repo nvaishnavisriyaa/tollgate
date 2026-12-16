@@ -27,6 +27,9 @@ func (b *Budget) roll(now time.Time) {
 	}
 }
 
+// Limited reports whether the budget has a limit.
+func (b *Budget) Limited() bool { return b.limit > 0 }
+
 // Exceeded reports whether today's budget is used up and, if so, how long
 // until it resets at the next UTC midnight.
 func (b *Budget) Exceeded(now time.Time) (bool, time.Duration) {

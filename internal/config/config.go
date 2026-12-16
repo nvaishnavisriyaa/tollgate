@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -62,14 +63,29 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	c, err := Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return c, nil
+}
+
+// Parse decodes, defaults and validates a config document.
+func Parse(raw []byte) (*Config, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields() // a typo in the config should fail loudly
 	var c Config
 	if err := dec.Decode(&c); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return nil, fmt.Errorf("parse: %w", err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("parse: unexpected data after the config object")
 	}
 	c.defaults()
-	return &c, c.validate()
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	return &c, nil
 }
 
 func (c *Config) defaults() {
@@ -145,16 +161,29 @@ func (c *Config) validate() error {
 	if h.IntervalMs < 0 || h.TimeoutMs < 0 || h.UnhealthyThreshold < 0 || h.HealthyThreshold < 0 {
 		return fmt.Errorf("health_check values must be positive")
 	}
+	if h.IntervalMs < 100 {
+		return fmt.Errorf("health_check.interval_ms must be at least 100 (probing faster would hammer the providers)")
+	}
+	if _, _, err := net.SplitHostPort(c.Listen); err != nil {
+		return fmt.Errorf("listen %q: %v (use a form like :8080)", c.Listen, err)
+	}
 	if c.RateLimit.RPS < 0 || c.RateLimit.Burst < 0 {
 		return fmt.Errorf("rate_limit values must not be negative")
 	}
-	seen := map[string]bool{}
+	seen, clientNames := map[string]bool{}, map[string]bool{}
 	for _, cl := range c.Clients {
 		if cl.Name == "" {
 			return fmt.Errorf("every client needs a name")
 		}
+		if clientNames[cl.Name] {
+			return fmt.Errorf("duplicate client name %q (names label metrics and logs)", cl.Name)
+		}
+		clientNames[cl.Name] = true
 		if cl.Key == "" {
 			return fmt.Errorf("client %q has no key (set key or key_env)", cl.Name)
+		}
+		if strings.ContainsFunc(cl.Key, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+			return fmt.Errorf("client %q: key contains spaces or control characters, so no request could ever match it", cl.Name)
 		}
 		if seen[cl.Key] {
 			return fmt.Errorf("duplicate key for client %q", cl.Name)

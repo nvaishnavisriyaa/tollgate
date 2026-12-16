@@ -17,13 +17,16 @@ import (
 	"math"
 	"net/http"
 	"net/http/httputil"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nvaishnavisriyaa/tollgate/internal/balancer"
 	"github.com/nvaishnavisriyaa/tollgate/internal/guard"
+	"github.com/nvaishnavisriyaa/tollgate/internal/jsonx"
 	"github.com/nvaishnavisriyaa/tollgate/internal/metrics"
 	"github.com/nvaishnavisriyaa/tollgate/internal/ratelimit"
 )
@@ -75,15 +78,21 @@ type Gateway struct {
 	blocked     *metrics.CounterVec
 	redactions  *metrics.CounterVec
 	tokens      *metrics.CounterVec
+	estimated   *metrics.CounterVec
+	panics      *metrics.CounterVec
+
+	modelsMu sync.Mutex
+	models   map[string]bool // model labels seen, capped at maxSeries
 }
 
 // attempt carries per-try state from the ReverseProxy callbacks back to ServeHTTP.
 type attempt struct {
 	client   *client
 	model    string
-	canRetry bool  // another backend could take the request if this one declines
-	declined int   // status of a 429/503 the gateway retried elsewhere instead of returning
-	err      error // set by ErrorHandler; nil means the response went to the client
+	prompt   float64 // estimated prompt tokens, for providers that report no usage
+	canRetry bool    // another backend could take the request if this one declines
+	declined int     // status of a 429/503 the gateway retried elsewhere instead of returning
+	err      error   // set by ErrorHandler; nil means the response went to the client
 }
 
 type attemptKey struct{}
@@ -110,6 +119,7 @@ func New(o Options) *Gateway {
 		log:       o.Logger,
 		accessLog: o.AccessLog,
 		reg:       &metrics.Registry{},
+		models:    map[string]bool{},
 	}
 	now := time.Now()
 	for _, c := range o.Clients {
@@ -130,6 +140,8 @@ func New(o Options) *Gateway {
 	g.blocked = g.reg.NewCounterVec("tollgate_guard_blocked_total", "Requests blocked by guardrails.", "reason")
 	g.redactions = g.reg.NewCounterVec("tollgate_pii_redactions_total", "PII values redacted before reaching a backend.", "type")
 	g.tokens = g.reg.NewCounterVec("tollgate_tokens_total", "LLM tokens reported by backends (JSON and streaming responses).", "client", "backend", "model")
+	g.estimated = g.reg.NewCounterVec("tollgate_tokens_estimated_total", "Tokens charged to budgets by estimate, for successful responses that reported no usage.", "client")
+	g.panics = g.reg.NewCounterVec("tollgate_panics_total", "Requests that hit an internal error and got a 500.")
 	g.reg.NewGaugeFunc("tollgate_client_tokens_today", "Tokens each client has used since UTC midnight (counted against daily_token_budget).", []string{"client"}, func() []metrics.Sample {
 		now := time.Now()
 		var s []metrics.Sample
@@ -172,8 +184,12 @@ func (g *Gateway) newProxy(b *balancer.Backend, rt http.RoundTripper) *httputil.
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(b.URL) // joins base path, e.g. https://api.groq.com/openai + /v1/chat/completions
 			pr.SetXForwarded()
-			// Swap the client's gateway key for the provider's key.
-			pr.Out.Header.Del("Authorization")
+			// Swap the client's gateway key for the provider's key, and drop
+			// anything a client could use to pass its own credentials or pick
+			// the provider account's organization or project.
+			for _, h := range clientOnlyHeaders {
+				pr.Out.Header.Del(h)
+			}
 			if b.APIKey != "" {
 				pr.Out.Header.Set("Authorization", "Bearer "+b.APIKey)
 			}
@@ -189,6 +205,7 @@ func (g *Gateway) newProxy(b *balancer.Backend, rt http.RoundTripper) *httputil.
 				res.Header.Set("X-Upstream-Request-Id", up)
 			}
 			res.Header.Del("X-Request-Id")
+			res.Header.Del("Set-Cookie") // provider cookies would be scoped to the gateway's domain
 			st, _ := res.Request.Context().Value(attemptKey{}).(*attempt)
 			if st == nil {
 				return nil
@@ -200,13 +217,20 @@ func (g *Gateway) newProxy(b *balancer.Backend, rt http.RoundTripper) *httputil.
 				st.declined = res.StatusCode
 				return fmt.Errorf("upstream returned %d", res.StatusCode)
 			}
-			record := func(n float64) { g.recordTokens(st, b.Name, n) }
+			record := func(n float64, estimated bool) { g.recordTokens(st, b.Name, n, estimated) }
+			// Estimate usage only for successful model calls: errors and
+			// listings carry no usage and cost nothing.
+			estimate := st.model != "" && res.StatusCode >= 200 && res.StatusCode < 300
 			ct := res.Header.Get("Content-Type")
 			switch {
 			case strings.HasPrefix(ct, "application/json"):
-				g.countTokens(res, record)
-			case strings.HasPrefix(ct, "text/event-stream") && res.Header.Get("Content-Encoding") == "":
-				res.Body = newUsageScanner(res.Body, record)
+				g.countTokens(res, st.prompt, estimate, record)
+			case strings.HasPrefix(ct, "text/event-stream"):
+				sc := newUsageScanner(res.Body, record)
+				if estimate {
+					sc.withEstimate(st.prompt)
+				}
+				res.Body = sc
 			}
 			return nil
 		},
@@ -222,21 +246,49 @@ func (g *Gateway) newProxy(b *balancer.Backend, rt http.RoundTripper) *httputil.
 	}
 }
 
-// recordTokens adds a response's token usage to the metrics and the client's daily budget.
-func (g *Gateway) recordTokens(st *attempt, backend string, n float64) {
-	model := st.model
-	if model == "" {
-		model = "unknown"
-	}
-	g.tokens.Add(n, st.client.name, backend, model)
+// recordTokens adds a response's token usage to the client's daily budget and
+// the metrics. Estimates go to their own metric, never to tokens_total.
+func (g *Gateway) recordTokens(st *attempt, backend string, n float64, estimated bool) {
 	st.client.budget.Add(n, time.Now())
+	if estimated {
+		g.estimated.Add(n, st.client.name)
+		return
+	}
+	g.tokens.Add(n, st.client.name, backend, g.modelLabel(st.model))
+}
+
+// modelLabel bounds the model label's cardinality: model names come from
+// clients, so past maxSeries distinct names (or for odd names) it is "other".
+func (g *Gateway) modelLabel(m string) string {
+	if m == "" {
+		return "unknown"
+	}
+	if len(m) > 128 || strings.ContainsFunc(m, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return "other"
+	}
+	g.modelsMu.Lock()
+	defer g.modelsMu.Unlock()
+	if g.models[m] {
+		return m
+	}
+	if len(g.models) >= maxSeries {
+		return "other"
+	}
+	g.models[m] = true
+	return m
 }
 
 // countTokens reads usage.total_tokens from a JSON response and puts the body back.
 // Bodies over the limit, or that fail to read, are passed through untouched.
-func (g *Gateway) countTokens(res *http.Response, record func(float64)) {
+func (g *Gateway) countTokens(res *http.Response, prompt float64, estimate bool, record func(float64, bool)) {
 	const limit = 4 << 20
+	charge := func(chars int) { // fallback when the provider reports no usage
+		if estimate {
+			record(prompt+estimateTokens(chars), true)
+		}
+	}
 	if res.ContentLength > limit {
+		charge(int(res.ContentLength))
 		return
 	}
 	orig := res.Body
@@ -248,6 +300,9 @@ func (g *Gateway) countTokens(res *http.Response, record func(float64)) {
 			io.Reader
 			io.Closer
 		}{io.MultiReader(bytes.NewReader(body), orig), orig}
+		if err == nil {
+			charge(len(body)) // over 4 MB: charge for at least what was seen
+		}
 		return
 	}
 	orig.Close()
@@ -267,7 +322,9 @@ func (g *Gateway) countTokens(res *http.Response, record func(float64)) {
 		}
 	}
 	if n := usageTokens(body); n > 0 {
-		record(n)
+		record(n, false)
+	} else {
+		charge(len(body))
 	}
 }
 
@@ -287,6 +344,20 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if g.accessLog {
 			g.log.Info("request", "id", r.Header.Get("X-Request-Id"), "method", r.Method, "path", r.URL.Path, "client", clientName,
 				"backend", backendName, "status", code, "duration_ms", dur.Milliseconds())
+		}
+	}()
+	// Contain bugs: a panic becomes a logged 500 instead of a dropped connection.
+	// http.ErrAbortHandler is how the proxy aborts a broken stream, so it is re-raised.
+	defer func() {
+		if p := recover(); p != nil {
+			if p == http.ErrAbortHandler {
+				panic(p)
+			}
+			g.panics.Inc()
+			g.log.Error("panic serving request", "id", r.Header.Get("X-Request-Id"), "panic", p, "stack", string(debug.Stack()))
+			if !rec.wrote {
+				writeError(rec, http.StatusInternalServerError, "internal_error", "internal gateway error")
+			}
 		}
 	}()
 
@@ -309,19 +380,25 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 2. Rate limit per client.
 	if allowed, wait := c.bucket.Allow(time.Now()); !allowed {
 		g.limited.Inc(c.name, "rate")
-		rec.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+		rec.Header().Set("Retry-After", retryAfter(wait))
 		writeError(rec, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded for client "+c.name)
 		return
 	}
 	if over, wait := c.budget.Exceeded(time.Now()); over {
 		g.limited.Inc(c.name, "token_budget")
-		rec.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+		rec.Header().Set("Retry-After", retryAfter(wait))
 		writeError(rec, http.StatusTooManyRequests, "token_budget_exceeded", "daily token budget used up for client "+c.name+"; it resets at 00:00 UTC")
 		return
 	}
 
-	// 3. Buffer the body (bounded) so guardrails can inspect it and so it can be replayed on failover.
+	// 3. Buffer the body (bounded in size and time) so guardrails can inspect it
+	// and so it can be replayed on failover. The deadline stops a client from
+	// holding a connection open by sending its body very slowly; it is lifted
+	// afterwards so long streaming responses are unaffected.
+	rc := http.NewResponseController(w)
+	rc.SetReadDeadline(time.Now().Add(bodyReadTimeout)) // not supported by every writer (tests); best effort
 	body, err := io.ReadAll(http.MaxBytesReader(rec, r.Body, g.maxBody))
+	rc.SetReadDeadline(time.Time{})
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
@@ -330,6 +407,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(rec, http.StatusBadRequest, "bad_body", "could not read request body")
 		}
 		return
+	}
+
+	// 3b. JSON must parse the same way for the gateway and the provider:
+	// no duplicate keys, no trailing data, bounded nesting.
+	isJSON := len(body) > 0 && jsonx.LooksLikeJSON(r.Header.Get("Content-Type"), body)
+	if isJSON {
+		if err := jsonx.Strict(body); err != nil {
+			writeError(rec, http.StatusBadRequest, "invalid_json", "request body is not valid JSON: "+err.Error())
+			return
+		}
 	}
 
 	// 4. Guardrails on prompt-carrying requests (chat, legacy completions, responses).
@@ -352,14 +439,37 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 5. Model policy: is the client allowed this model, and does any backend serve it?
-	model := requestModel(r, body)
-	if model != "" && len(c.models) > 0 && !balancer.MatchModel(c.models, model) {
-		writeError(rec, http.StatusForbidden, "model_not_allowed", "client "+c.name+" may not use model "+model)
-		return
+	var model string
+	if isJSON {
+		if model, err = requestModel(body); err != nil {
+			writeError(rec, http.StatusBadRequest, "invalid_model", err.Error())
+			return
+		}
+	}
+	if len(c.models) > 0 {
+		// Fail closed: a restricted client must name an allowed model on any
+		// request that could run one. Only reads (GET/HEAD) may omit it.
+		if model == "" && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeError(rec, http.StatusForbidden, "model_required", "client "+c.name+" may only call specific models, so requests need a JSON \"model\" field")
+			return
+		}
+		if model != "" && !balancer.MatchModel(c.models, model) {
+			writeError(rec, http.StatusForbidden, "model_not_allowed", "client "+c.name+" may not use model "+model)
+			return
+		}
 	}
 	if !g.pool.Serves(model) {
 		writeError(rec, http.StatusNotFound, "model_not_found", "no upstream serves model "+model)
 		return
+	}
+
+	// 5b. A budget is only as good as its usage data: ask the provider to
+	// report usage on streams, which OpenAI-style APIs omit unless asked.
+	if c.budget.Limited() && isJSON && guarded(r) {
+		if body, err = requireStreamUsage(body); err != nil {
+			writeError(rec, http.StatusBadRequest, "invalid_json", err.Error())
+			return
+		}
 	}
 
 	// 6. Pick a backend and proxy. On a connection error, mark it down and try the
@@ -383,7 +493,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		tried[b] = true
 		backendName = b.Name
 
-		st := &attempt{client: c, model: model, canRetry: g.pool.Available(unusable)}
+		st := &attempt{client: c, model: model, prompt: estimateTokens(len(body)), canRetry: g.pool.Available(unusable)}
 		out := r.WithContext(context.WithValue(r.Context(), attemptKey{}, st))
 		out.Body = io.NopCloser(bytes.NewReader(body))
 		out.ContentLength = int64(len(body))
@@ -425,16 +535,62 @@ func (g *Gateway) forward(b *balancer.Backend, w http.ResponseWriter, r *http.Re
 	g.proxies[b].ServeHTTP(w, r)
 }
 
-// requestModel returns the "model" field of a JSON request body, if any.
-func requestModel(r *http.Request, body []byte) string {
-	if r.Method != http.MethodPost || len(body) == 0 {
-		return ""
+// retryAfter formats a wait as a Retry-After value in whole seconds, rounded
+// up and at least 1, so a client is never told to retry immediately.
+func retryAfter(wait time.Duration) string {
+	return strconv.Itoa(max(1, int(math.Ceil(wait.Seconds()))))
+}
+
+// requestModel returns the "model" field of a JSON request body ("" if the
+// body is not an object or has no model). Keys are matched exactly, as
+// providers do; Go's struct decoding would also accept "Model" or "MODEL".
+func requestModel(body []byte) (string, error) {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil {
+		return "", nil // valid JSON (checked earlier) but not an object
 	}
-	var v struct {
-		Model string `json:"model"`
+	raw, ok := top["model"]
+	if !ok {
+		return "", nil
 	}
-	json.Unmarshal(body, &v) // a non-JSON body simply has no model
-	return v.Model
+	var model string
+	if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &model) != nil {
+		return "", errors.New(`"model" must be a string`)
+	}
+	return model, nil
+}
+
+// requireStreamUsage sets stream_options.include_usage on a streaming request,
+// so the provider reports the tokens used. Other requests are returned as is.
+func requireStreamUsage(body []byte) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber() // keep numbers exactly as sent
+	var req map[string]any
+	if dec.Decode(&req) != nil {
+		return body, nil // not an object: nothing to change
+	}
+	if stream, _ := req["stream"].(bool); !stream {
+		return body, nil
+	}
+	opts, ok := req["stream_options"].(map[string]any)
+	if !ok {
+		if req["stream_options"] != nil {
+			return nil, errors.New(`"stream_options" must be an object`)
+		}
+		opts = map[string]any{}
+	}
+	if v, _ := opts["include_usage"].(bool); v {
+		return body, nil
+	}
+	opts["include_usage"] = true
+	req["stream_options"] = opts
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(req); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
 // guarded reports whether a request carries a prompt the guardrails must inspect.

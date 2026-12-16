@@ -2,6 +2,7 @@
 package ratelimit
 
 import (
+	"math"
 	"sync"
 	"time"
 )
@@ -38,10 +39,15 @@ func (b *Bucket) Allow(now time.Time) (bool, time.Duration) {
 		b.tokens = min(b.burst, b.tokens+elapsed*b.rate)
 		b.last = now
 	}
-	if b.tokens >= 1 {
-		b.tokens--
+	// Refills are floating point, so a bucket that should hold exactly one
+	// token can hold 0.9999999. Treat such rounding error as a full token.
+	const epsilon = 1e-9
+	if b.tokens >= 1-epsilon {
+		b.tokens = max(b.tokens-1, 0)
 		return true, 0
 	}
-	wait := time.Duration((1 - b.tokens) / b.rate * float64(time.Second))
-	return false, wait
+	// Round the wait up, and never report zero: a denied client told to wait
+	// 0s would retry in a tight loop.
+	wait := time.Duration(math.Ceil((1 - b.tokens) / b.rate * float64(time.Second)))
+	return false, max(wait, time.Nanosecond)
 }

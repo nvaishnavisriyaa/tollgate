@@ -21,7 +21,10 @@ import json
 import os
 import sys
 
-import requests
+try:
+    import requests
+except ImportError:
+    sys.exit("This example needs the requests library: pip install requests")
 
 
 def sse_events(resp):
@@ -93,42 +96,91 @@ def main() -> int:
     except requests.ConnectionError:
         print(f"Could not reach the gateway at {url}. Is it running?", file=sys.stderr)
         return 1
-
-    print(f"[backend: {resp.headers.get('X-Tollgate-Backend', 'none')}, "
-          f"request id: {resp.headers.get('X-Request-Id', '?')}]", file=sys.stderr)
-    if resp.status_code != 200:
-        # Gateway errors (401 bad key, 429 rate limited, 400 guardrails) and
-        # provider errors (e.g. 401 when NVIDIA_API_KEY is unset) land here.
-        print(f"HTTP {resp.status_code}: {resp.text}", file=sys.stderr)
-        if resp.status_code == 429:
-            print(f"Retry after {resp.headers.get('Retry-After')}s.", file=sys.stderr)
+    except requests.Timeout:
+        print("The gateway did not answer in time.", file=sys.stderr)
         return 1
 
-    if not stream:
-        msg = resp.json()["choices"][0]["message"]
-        if msg.get("reasoning_content"):
-            print("--- thinking ---\n" + msg["reasoning_content"] + "\n--- answer ---")
-        print(msg.get("content", ""))
-        return 0
+    with resp:
+        print(f"[backend: {resp.headers.get('X-Tollgate-Backend', 'none')}, "
+              f"request id: {resp.headers.get('X-Request-Id', '?')}]", file=sys.stderr)
+        if resp.status_code != 200:
+            # Gateway errors (401 bad key, 429 rate limited, 400 guardrails) and
+            # provider errors (e.g. 401 when NVIDIA_API_KEY is unset) land here.
+            print(f"HTTP {resp.status_code}: {resp.text[:2000]}", file=sys.stderr)
+            if resp.status_code == 429 and resp.headers.get("Retry-After"):
+                print(f"Retry after {resp.headers['Retry-After']}s.", file=sys.stderr)
+            return 1
+        try:
+            return print_json(resp) if not stream else print_stream(resp)
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as e:
+            print(f"\nThe connection broke before the reply finished: {e}", file=sys.stderr)
+            return 1
 
+
+def as_dict(v):
+    """Return v if it is a JSON object, else an empty dict (providers vary)."""
+    return v if isinstance(v, dict) else {}
+
+
+def text_of(v):
+    """Return v if it is a non-empty string, else "" (content can be null)."""
+    return v if isinstance(v, str) else ""
+
+
+def print_json(resp) -> int:
+    try:
+        body = resp.json()
+    except ValueError:
+        print(f"The reply was not JSON: {resp.text[:500]}", file=sys.stderr)
+        return 1
+    choices = as_dict(body).get("choices")
+    if not isinstance(choices, list) or not choices:
+        print(f"The reply had no choices: {json.dumps(body)[:500]}", file=sys.stderr)
+        return 1
+    msg = as_dict(as_dict(choices[0]).get("message"))
+    thinking = text_of(msg.get("reasoning_content")) or text_of(msg.get("reasoning"))
+    if thinking:
+        print("--- thinking ---\n" + thinking + "\n--- answer ---")
+    print(text_of(msg.get("content")))
+    return 0
+
+
+def print_stream(resp) -> int:
     # Server-Sent Events: one "data: {json}" line per chunk, ending with "data: [DONE]".
-    section = None
+    section, done, bad = None, False, 0
     for data in sse_events(resp):
         if data.strip() == "[DONE]":
+            done = True
             break
-        chunk = json.loads(data)
-        for choice in chunk.get("choices", []):
-            delta = choice.get("delta", {})
-            for key, label in (("reasoning_content", "thinking"), ("content", "answer")):
-                text = delta.get(key)
+        try:
+            chunk = as_dict(json.loads(data))
+        except ValueError:
+            bad += 1  # skip a garbled chunk rather than lose the whole reply
+            continue
+        if "error" in chunk:  # some providers report failures inside the stream
+            print(f"\nThe provider reported an error: {json.dumps(chunk['error'])[:500]}", file=sys.stderr)
+            return 1
+        choices = chunk.get("choices")
+        for choice in choices if isinstance(choices, list) else []:
+            delta = as_dict(as_dict(choice).get("delta"))
+            for keys, label in ((("reasoning_content", "reasoning"), "thinking"), (("content",), "answer")):
+                text = "".join(text_of(delta.get(k)) for k in keys)
                 if text:
                     if section != label:
                         print(f"\n--- {label} ---", flush=True)
                         section = label
                     print(text, end="", flush=True)
     print()
+    if bad:
+        print(f"(skipped {bad} chunk(s) that were not valid JSON)", file=sys.stderr)
+    if not done:
+        print("The stream ended before the provider said it was finished; the reply may be cut off.", file=sys.stderr)
+        return 1
     return 0
 
-
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nStopped.", file=sys.stderr)
+        sys.exit(130)
